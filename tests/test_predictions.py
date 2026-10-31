@@ -105,7 +105,7 @@ def test_size_card_shows_the_fair_score_and_keeps_the_plain_one():
     col = next(c for c in P.summarize(rows) if c["key"] == "size_price")["cols"][0]
     assert col["plain"] == 80 and col["rate"] == 50 and col["bigger"] == 80
     assert col["base"] == 100 and col["plain_base"] == 100, "the guess was right every time"
-    assert col["n"] == 10 and col["ci"] == 0
+    assert col["n"] == 10 and col["days"] == 1 and col["few"] and col["ci"] is None, "one day: no ± in days"
 
 
 def test_size_pending_today():
@@ -210,16 +210,16 @@ def test_touch_trade_levels_open_and_previous_session():
     assert no_prev["prev close"] == [None, None]
 
 
-def test_size_predictions_every_7_5_minutes():
+def test_size_predictions_every_minute():
     ms = P._check_times(15)
-    assert ms[:6] == [15, 23, 30, 38, 45, 53], "9:45, 9:53, 10:00, 10:08, ..."
-    assert ms[-1] == 375 and (ms[-1] - ms[0]) / (len(ms) - 1) == 7.5
+    assert ms[:3] == [15, 16, 17] and ms[-1] == 375 and len(ms) == 361
+    assert P._check_times(15, 7.5)[:4] == [15, 23, 30, 38], "the moments signed_gex_test was run on"
     bars = bars_from([100 + (i % 3) for i in range(80)], wick=0)
     base = {(m, h): 5.0 for h in P.HORIZONS for m in range(0, 391)}
     snaps = [(T0 + 60 * i, {"total_gex": "1e8"}) for i in range(80)]      # one a minute: none goes stale
     rows = P.predict_size(DAY, bars, base, snaps, [], now=T0 + 86400)
     times = sorted({(r["t"] - T0) // 60 for r in rows if r["kind"] == "size_regime"})
-    assert times[:4] == [15, 23, 30, 38]
+    assert times[:4] == [15, 16, 17, 18]
     assert all(r["prev"] for r in rows if r["kind"] == "size_regime"), "the no-GEX guess at every one (the 15 min before)"
 
 
@@ -322,6 +322,104 @@ def test_day_type_card_before_any_new_day_has_no_score():
 def test_day_type_card_leaves_out_days_the_guesses_cant_call():
     rows = [day_type_row("2026-11-02", -1, 30.0, yesterday=None), day_type_row("2026-11-03", -1, None)]
     assert next(c for c in P.summarize(rows) if c["key"] == "day_type")["cols"][0]["n"] == 0
+
+
+# ── every minute: ± in days, and flow ─────────────────────────────────────────
+
+def test_fair_days_gives_the_score_of_fair():
+    calls = [(f"d{i}", True, True) for i in range(8)] + [(f"d{i}", False, False) for i in range(4)] + [(f"d{i}", True, False) for i in range(4)]
+    plain = P._fair([(s, w) for _, s, w in calls])
+    assert P._fair_days(calls)["rate"] == plain["rate"] == 75
+
+
+def test_fair_days_doesnt_shrink_with_more_calls_on_the_same_days():
+    # twelve days, half right and half wrong: 60 calls a day say no more than one a day
+    one = [(f"d{d}", d % 2 == 0, True) for d in range(12)] + [(f"d{d}", d % 2 == 1, False) for d in range(12)]
+    many = one * 60
+    assert P._fair_days(one)["ci"] == P._fair_days(many)["ci"] > 15
+    assert P._fair([(s, w) for _, s, w in many])["ci"] < P._fair([(s, w) for _, s, w in one])["ci"] / 5, \
+        "what counting calls would have claimed"
+
+
+def test_fair_days_flags_too_few_days_and_only_one_kind_of_move():
+    assert P._fair_days([("a", True, True), ("a", False, False)])["few"] is True
+    days = [(f"d{i}", True, True) for i in range(P.MIN_DAYS)]
+    assert P._fair_days(days) == {"rate": None, "ci": None, "days": P.MIN_DAYS, "few": False}
+    assert P._fair_days([]) == {"rate": None, "ci": None, "days": 0, "few": True}
+
+
+def test_flow_minutes_turns_the_running_total_into_each_minute(tmp_path):
+    (tmp_path / f"delta_flow_ticks_{DAY}.json").write_text(json.dumps({"points": {
+        "0dte_call": [{"time": T0, "value": 100.0}, {"time": T0 + 60, "value": 150.0}],
+        "0dte_put": [{"time": T0 + 60, "value": -30.0}, {"time": T0 + 120, "value": -10.0}],
+        "call": [{"time": T0, "value": 999.0}]}}), encoding="utf-8")
+    assert P.flow_minutes(DAY, str(tmp_path)) == {T0: 100.0, T0 + 60: 20.0, T0 + 120: 20.0}
+    assert P.flow_minutes("2026-10-22", str(tmp_path)) == {}
+
+
+def flow_day():
+    closes = [100.0 + i for i in range(60)]              # up a point a minute
+    return bars_from(closes, wick=0), {T0 + 60 * m: 10.0 for m in range(60)}
+
+
+def test_flow_uses_finished_minutes_and_calls_the_next_ones():
+    bars, flow = flow_day()
+    t = T0 + 60 * 20
+    rows = P.predict_flow(DAY, bars, flow, now=T0 + 86400)
+    r = next(x for x in rows if x["t"] == t)
+    assert r["flow"] == {"1": 10, "5": 50, "15": 150} and r["predict"] == "up"
+    assert r["spot"] == 119.0, "the 9:49 bar's close: the last finished minute"
+    assert r["past"] == {"1": 1.0, "5": 5.0, "15": 15.0}
+    assert r["h"] == {"1": 1.0, "5": 5.0, "15": 15.0}, "from that close to the close 1, 5, 15 min on"
+    assert P.grade(r, 5) is True and P.status(r, T0 + 86400) == "hit"
+
+
+def test_flow_call_uses_nothing_from_its_own_minute_on():
+    bars, flow = flow_day()
+    t = T0 + 60 * 20
+    a = next(x for x in P.predict_flow(DAY, bars, flow, now=t) if x["t"] == t)
+    later = {**flow, t: 1e9, t + 60: -1e9}
+    b = next(x for x in P.predict_flow(DAY, bars[:20], later, now=t) if x["t"] == t)
+    assert a == b and a["h"] == {"1": None, "5": None, "15": None}
+    assert P.status(a, t) == "pending" and P.status(a, t + 60 * 8) == "undecided"
+    assert not [x for x in P.predict_flow(DAY, bars, flow, now=t) if x["t"] > t]
+
+
+def test_flow_with_nothing_traded_makes_no_call():
+    bars, _ = flow_day()
+    rows = P.predict_flow(DAY, bars, {T0: 5.0}, now=T0 + 86400)
+    r = next(x for x in rows if x["t"] == T0 + 60 * 30)
+    assert r["predict"] is None and P.status(r, T0 + 86400) == "comparison"
+    assert P.predict_flow(DAY, bars, {}, now=T0 + 86400) == []
+
+
+def flow_row(day, flow, past, move):
+    return {"kind": "flow", "day": day, "t": 1, "flow": {"1": flow, "5": flow, "15": flow}, "past": {"1": past, "5": past, "15": past},
+            "h": {"1": move, "5": move, "15": move}, "predict": "up" if flow > 0 else "down"}
+
+
+def test_flow_cards_score_up_and_down_moves_alike():
+    # net sold into a market that only fell: right every time, and no credit for it
+    rows = [flow_row(f"2026-10-{d:02d}", -5, -1.0, -2.0) for d in range(1, 13)]
+    rows += [flow_row("2026-10-20", 5, -1.0, 2.0)]
+    card = next(c for c in P.summarize(rows) if c["key"] == "flow_5")
+    col = card["cols"][1]
+    assert col["label"] == "next 5 min" and col["named"] and col["n"] == 13 and col["rate"] == 100
+    assert col["base"] == 50, "price's own last move: right on the falls, wrong on the rise"
+    assert card["days"] == 13 and not col["few"]
+
+
+def test_flow_cards_leave_out_a_minute_with_no_flow_or_no_move():
+    rows = [flow_row(DAY, 0, 1.0, 2.0), flow_row(DAY, 5, 0.0, 2.0), flow_row(DAY, 5, 1.0, 0.0), flow_row(DAY, 5, 1.0, None), flow_row(DAY, 5, None, 2.0)]
+    assert next(c for c in P.summarize(rows) if c["key"] == "flow_1")["cols"][0]["n"] == 0
+
+
+def test_todays_list_shows_minute_calls_only_every_15_min():
+    rows = [{"kind": "size_price", "day": DAY, "t": T0 + 60 * m, "predict": "bigger", "h": {"30": None}} for m in (15, 16, 29, 30)]
+    rows += [{"kind": "level", "day": DAY, "t": T0 + 60 * 16, "predict": "hold", "first": "hold", "min": 1, "until": T0}]
+    rows += [{"kind": "trade", "level": "none", "day": DAY, "t": T0 + 60 * 16, "predict": None}]
+    got = [(r["kind"], (r["t"] - T0) // 60) for r in P._listed(rows, T0 + 60 * 40)]
+    assert got == [("size_price", 30), ("size_price", 15), ("level", 16)] or got == [("size_price", 30), ("level", 16), ("size_price", 15)]
 
 
 def test_charm_drift(tmp_path):
