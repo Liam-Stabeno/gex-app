@@ -223,6 +223,107 @@ def test_size_predictions_every_7_5_minutes():
     assert all(r["prev"] for r in rows if r["kind"] == "size_regime"), "the no-GEX guess at every one (the 15 min before)"
 
 
+# ── day type ──────────────────────────────────────────────────────────────────
+
+NOON = T0 + 60 * P.DAY_TYPE_MIN
+CLOSE = T0 + 60 * P.SESSION_MIN
+BEFORE = [f"2026-10-{d:02d}" for d in range(1, 13)]
+
+
+def day_bars(day, morning, rest, minutes=P.SESSION_MIN):
+    """A session ranging `morning` pts until 12:00 and `rest` after."""
+    t = P._open_ts(day)
+    return [(t + 60 * m, 100.0, 100.0 + (morning if m < P.DAY_TYPE_MIN else rest) / 2,
+             100.0 - (morning if m < P.DAY_TYPE_MIN else rest) / 2, 100.0) for m in range(minutes)]
+
+
+def history(last_rest=20.0, sessions=BEFORE):
+    """Usual: 10 pts to 12:00, 20 after. The last session's afternoon can differ."""
+    by_day = {d: day_bars(d, 10.0, 20.0) for d in sessions}
+    by_day[sessions[-1]] = day_bars(sessions[-1], 10.0, last_rest)
+    return by_day
+
+
+NEGATIVE = [(NOON - 60, {"total_gex": "-3e8"})]
+
+
+def test_day_type_calls_at_noon_and_grades_only_after_the_close():
+    bars = day_bars(DAY, 30.0, 50.0)
+    by_day = history()
+    assert P.predict_day_type(DAY, bars, by_day, NEGATIVE, now=NOON - 1) == [], "no call before 12:00"
+    r = P.predict_day_type(DAY, bars, by_day, NEGATIVE, now=NOON)[0]
+    assert r["predict"] == "bigger" and r["usual"] == 20.0 and r["range"] is None and r["so_far"] is True
+    assert r["t"] == NOON and P.status(r, NOON) == "pending"
+    late = P.predict_day_type(DAY, bars, by_day, NEGATIVE, now=CLOSE - 60)[0]
+    assert late["range"] is None and P.status(late, CLOSE - 60) == "pending", "most of the afternoon isn't all of it"
+    done = P.predict_day_type(DAY, bars, by_day, NEGATIVE, now=CLOSE)[0]
+    assert done["range"] == 50.0 and P.grade(done) is True and P.status(done, CLOSE) == "hit"
+    positive = [(NOON - 60, {"total_gex": "3e8"})]
+    miss = P.predict_day_type(DAY, bars, by_day, positive, now=CLOSE)[0]
+    assert miss["predict"] == "smaller" and P.status(miss, CLOSE) == "miss"
+
+
+def test_day_type_call_uses_nothing_from_after_noon():
+    full = day_bars(DAY, 30.0, 50.0)
+    morning = day_bars(DAY, 30.0, 50.0, minutes=P.DAY_TYPE_MIN)
+    by_day = history()
+    assert P.predict_day_type(DAY, full, by_day, NEGATIVE, now=NOON) == P.predict_day_type(DAY, morning, by_day, NEGATIVE, now=NOON)
+    assert P.predict_day_type(DAY, full, by_day, [(NOON + 1, {"total_gex": "-3e8"})], now=CLOSE) == [], "a later snapshot"
+    assert P.predict_day_type(DAY, full, by_day, [(NOON - P.STALE_SEC - 1, {"total_gex": "-3e8"})], now=CLOSE) == [], "a stale one"
+    later = history()
+    later["2026-10-22"] = day_bars("2026-10-22", 90.0, 90.0)
+    assert P.predict_day_type(DAY, full, later, NEGATIVE, now=NOON) == P.predict_day_type(DAY, full, by_day, NEGATIVE, now=NOON), \
+        "only sessions before the day make the usual"
+
+
+def test_day_type_half_day_goes_undecided():
+    r = P.predict_day_type(DAY, day_bars(DAY, 30.0, 50.0, minutes=210), history(), NEGATIVE, now=CLOSE)[0]
+    assert r["range"] is None and P.grade(r) is None and P.status(r, CLOSE) == "undecided"
+
+
+def test_day_type_needs_enough_sessions_for_a_usual():
+    assert P.predict_day_type(DAY, day_bars(DAY, 30.0, 50.0), history(sessions=BEFORE[:9]), NEGATIVE, now=NOON) == []
+
+
+def test_day_type_yesterday_guess_skips_a_short_session():
+    bars = day_bars(DAY, 30.0, 50.0)
+    assert P.predict_day_type(DAY, bars, history(last_rest=40.0), NEGATIVE, now=NOON)[0]["yesterday"] is True
+    assert P.predict_day_type(DAY, bars, history(), NEGATIVE, now=NOON)[0]["yesterday"] is False
+    short = history(last_rest=40.0)
+    short["2026-10-20"] = day_bars("2026-10-20", 90.0, 90.0, minutes=100)
+    assert P.predict_day_type(DAY, bars, short, NEGATIVE, now=NOON)[0]["yesterday"] is True, "not a full session"
+
+
+def day_type_row(day, gex, moved, so_far=False, yesterday=False):
+    return {"kind": "day_type", "day": day, "t": 1, "gex": gex, "predict": "bigger" if gex < 0 else "smaller",
+            "usual": 20.0, "range": moved, "so_far": so_far, "yesterday": yesterday}
+
+
+def test_day_type_card_scores_only_the_days_after_it_was_found():
+    # the days that found it: always right. New days: right on 3 of 4
+    found = [day_type_row("2026-10-29", -1, 30.0), day_type_row("2026-10-30", 1, 10.0)]
+    new = [day_type_row("2026-11-02", -1, 30.0, so_far=True), day_type_row("2026-11-03", -1, 30.0, so_far=True),
+           day_type_row("2026-11-04", 1, 10.0), day_type_row("2026-11-05", -1, 10.0)]
+    card = next(c for c in P.summarize(found + new) if c["key"] == "day_type")
+    col = card["cols"][0]
+    assert card["days"] == 4 and (col["n"], col["hits"]) == (4, 3)
+    assert col["rate"] == 75, "2 of 2 bigger days, 1 of 2 smaller"
+    assert col["base"] == 100, "the day-so-far guess was right all four times"
+    assert "new days so far: 3 right of 4" in card["detail"]
+    assert "the 2 days it was found on" in card["detail"] and "fair 100" in card["detail"]
+
+
+def test_day_type_card_before_any_new_day_has_no_score():
+    card = next(c for c in P.summarize([day_type_row("2026-10-30", -1, 30.0)]) if c["key"] == "day_type")
+    assert card["cols"][0]["rate"] is None and card["cols"][0]["base"] is None and card["days"] == 0
+    assert card["detail"].startswith("new days so far: 0 right of 0")
+
+
+def test_day_type_card_leaves_out_days_the_guesses_cant_call():
+    rows = [day_type_row("2026-11-02", -1, 30.0, yesterday=None), day_type_row("2026-11-03", -1, None)]
+    assert next(c for c in P.summarize(rows) if c["key"] == "day_type")["cols"][0]["n"] == 0
+
+
 def test_charm_drift(tmp_path):
     # 14:00: a big 0DTE put block below price (dealers short it, hedged with short futures):
     # as it decays they buy those back, flow BUY at price → closes higher; it did

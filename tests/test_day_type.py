@@ -21,11 +21,11 @@ def bars(n, lo=0):
 
 
 def test_session_range_only_covers_its_stretch():
-    assert dt.session_range(bars(60), T, 0, 10) == (101 + 9) - (99 - 9)
+    assert dt.P.session_range(bars(60), T, 0, 10) == (101 + 9) - (99 - 9)
 
 
 def test_session_range_refuses_a_stretch_mostly_missing():
-    assert dt.session_range(bars(5), T, 0, 10) is None
+    assert dt.P.session_range(bars(5), T, 0, 10) is None
 
 
 def test_reading_at_uses_the_latest_snapshot_before_and_goes_stale():
