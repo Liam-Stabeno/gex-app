@@ -13,10 +13,12 @@ GEX tends to follow them). One day is one observation, so moments inside a day c
 inflate it. The fair score is predictions._fair; a reading counts only if it beats both
 guesses by more than its 95% bar over days, in both halves of the days.
 
+The one reading that did, net GEX at 12:00, is graded each day on the scoreboard
+(predictions.py, DAY TYPE), with the same ranges.
+
 Run:  python tools/day_type_test.py      (the .venv)
 """
 import os
-import statistics
 import sys
 from bisect import bisect_right
 from datetime import date
@@ -30,24 +32,9 @@ import gex_stats  # noqa: E402
 import predictions as P  # noqa: E402
 import signed_gex_test as sg  # noqa: E402
 
-CHECKS = {'9:45': 15, '10:00': 30, '10:30': 60, '12:00': 150}
-USUAL_DAYS, MIN_USUAL = 20, 10
+CHECKS = {'9:45': 15, '10:00': 30, '10:30': 60, '12:00': P.DAY_TYPE_MIN}
 READINGS = ('at_price', 'net')
 NAMES = {'at_price': 'GEX at price', 'net': 'net GEX'}
-
-
-def session_range(bars: list, t_open: int, lo: int, hi: int) -> float | None:
-    """The range of minutes lo..hi after 9:30 (None if much of it is missing)."""
-    w = [b for b in bars if t_open + 60 * lo <= b[0] < t_open + 60 * hi]
-    return P._range(w) if len(w) >= 0.8 * (hi - lo) else None
-
-
-def usual_range(day: str, days: list, by_day: dict, lo: int, hi: int) -> float | None:
-    """The median of that stretch over the sessions before `day`."""
-    i = days.index(day)
-    vals = [v for d in days[max(i - USUAL_DAYS, 0):i]
-            if (v := session_range(by_day[d], P._open_ts(d), lo, hi)) is not None]
-    return statistics.median(vals) if len(vals) >= MIN_USUAL else None
 
 
 def reading_at(t: float, tl: list, tt: list) -> float | None:
@@ -62,17 +49,16 @@ def day_rows(day: str, days: list, by_day: dict) -> list:
     tl = P.level_timeline(heat) if heat.get('times') else []
     tt = [x[0] for x in tl]
     rows = []
-    i = days.index(day)
-    r, u = (session_range(by_day[days[i - 1]], P._open_ts(days[i - 1]), 0, P.SESSION_MIN),
-            usual_range(days[i - 1], days, by_day, 0, P.SESSION_MIN)) if i else (None, None)
+    prior = days[:days.index(day)]
+    yesterday = P.ran_big(prior, by_day)
     for name, m in CHECKS.items():
-        rest, so_far = session_range(bars, t_open, m, P.SESSION_MIN), session_range(bars, t_open, 0, m)
-        u_rest, u_far = usual_range(day, days, by_day, m, P.SESSION_MIN), usual_range(day, days, by_day, 0, m)
+        rest, so_far = P.session_range(bars, t_open, m, P.SESSION_MIN), P.session_range(bars, t_open, 0, m)
+        u_rest, u_far = P.usual_range(prior, by_day, m, P.SESSION_MIN), P.usual_range(prior, by_day, 0, m)
         if None in (rest, so_far, u_rest, u_far) or rest == u_rest:
             continue
         t = t_open + 60 * m
         rows.append({'day': day, 'check': name, 'bigger': rest > u_rest, 'ratio': rest / u_rest, 'guess': so_far > u_far,
-                     'yesterday': None if r is None or u is None else r > u,
+                     'yesterday': yesterday,
                      'at_price': reading_at(t, tl, tt), 'net': P._at(snaps, t, 'total_gex')})
     return rows
 
@@ -93,7 +79,7 @@ def score(x: pd.DataFrame, col: str) -> dict:
 
 def main():
     by_day = P.sessions(max_age=0)
-    days = [d for d in sorted(by_day) if len(by_day[d]) >= sg.SIZE_DAYS]
+    days = P.full_sessions(by_day)
     rows = []
     for day in days:
         if P.snapshots(day):
@@ -106,7 +92,7 @@ def main():
     for name in CHECKS:
         for col in READINGS:
             x = df[(df['check'] == name) & df[col].notna() & df['yesterday'].notna()]
-            if x['bigger'].nunique() < 2 or x['guess'].nunique() < 2 or x['yesterday'].nunique() < 2 or len(x) < MIN_USUAL:
+            if x['bigger'].nunique() < 2 or x['guess'].nunique() < 2 or x['yesterday'].nunique() < 2 or len(x) < P.MIN_USUAL:
                 continue
             s = score(x, col)
             neg, pos = x[x[col] < 0], x[x[col] >= 0]

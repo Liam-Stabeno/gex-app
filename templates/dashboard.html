@@ -3370,7 +3370,7 @@
         let _pred = null;
         const PRED_NAME = { size_regime: 'SIZE · regime', size_price: 'SIZE · GEX at price', level: 'LEVEL',
                             run: 'BREAK', pin_true: 'PIN · True Pin', pin_0dte: 'PIN · 0DTE pin', trade: 'TOUCH TRADE',
-                            charm: 'CHARM' };
+                            charm: 'CHARM', day_type: 'DAY TYPE' };
         const PRED_STATUS = { hit: 'right', miss: 'wrong', pending: 'pending', undecided: 'undecided', comparison: 'comparison' };
         const predMoney = v => { const a = Math.abs(v);
             return (v < 0 ? '-' : '+') + (a >= 1e9 ? (a / 1e9).toFixed(1) + 'B' : a >= 1e6 ? (a / 1e6).toFixed(0) + 'M' : (a / 1e3).toFixed(0) + 'K'); };
@@ -3390,7 +3390,8 @@
                     over every recorded session and today live. Each hit rate is next to what a guess <b>without</b> GEX scored on the same moments:
                     <span style="color:#00ff88">green</span> = GEX beat it by more than the ±, white = no better, <span style="color:#ff5c6c">red</span> = worse,
                     grey = too few yet. Predictions in one session overlap, so read the ± as a minimum.
-                    The two Size rows show a <b>fair score</b>: the hit rate on the bigger moves and on the smaller ones, averaged, so saying "bigger" through a busy stretch scores 50, not the share of big moves.</div>
+                    The Size and Day type rows show a <b>fair score</b>: the hit rate on the bigger moves and on the smaller ones, averaged, so saying "bigger" through a busy stretch scores 50, not the share of big moves.
+                    Day type is one call a day, and only days after it was found count.</div>
                 <div class="pred-scroll"><table class="pred-table">
                     <thead><tr><th>PREDICTION</th><th>WHAT IT SAYS · COMPARED WITH</th><th>15 MIN</th><th>30 MIN</th><th>60 MIN</th></tr></thead>
                     <tbody id="pred-body"><tr><td colspan="5" class="pred-sub">Loading…</td></tr></tbody>
@@ -3437,6 +3438,9 @@
                     return `dealers' 0DTE charm flow ${r.flow >= 0 ? 'BUY' : 'SELL'} ${predMoney(Math.abs(r.flow)).slice(1)}/hr at ${r.spot.toFixed(1)}`
                         + ` → closes ${r.predict === 'up' ? 'higher' : 'lower'}` + (r.pull != null ? ` · pull ${r.pull}` : '')
                         + (r.close != null ? ` · closed ${r.close.toFixed(1)}` : '');
+                case 'day_type':
+                    return `net GEX ${predMoney(gexU(r.gex, r.spot))} at noon → rest of the day ${r.predict} than the usual ${r.usual.toFixed(1)} pts`
+                        + (r.range != null ? ` · ran ${r.range.toFixed(1)}` : '');
                 default:
                     return `pin ${r.pin} with price ${r.spot.toFixed(1)}, 0DTE GEX ${predMoney(gexU(r.gex0, r.spot))}`
                         + (r.predict ? ' → the close lands nearer the pin' : ' · for comparison (0DTE gamma negative)')

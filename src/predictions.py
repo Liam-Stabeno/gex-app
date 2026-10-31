@@ -31,6 +31,11 @@ TOUCH TRADE      price comes within 5 pts of a level (gold strike, 0DTE put wall
                  other. Also whether SPX went 5 pts the trade's way before 5 the other way
                  within 30 min. Each level is graded on the trade tools/odte_level_test.py
                  found promising (2026-10-28), against the same trade every 15 min at no level.
+DAY TYPE         12:00, one call a day: net GEX negative -> the rest of the day's range is
+                 bigger than usual; positive -> smaller. Usual = the median of that stretch
+                 over the sessions before. Against two guesses without GEX: the day so far ran
+                 bigger than usual, and yesterday did. tools/day_type_test.py found it on the
+                 days to DAY_TYPE_FOUND, so only the days after count as its score.
 
 No prediction looks ahead: each uses the latest snapshot at or before its time, and the
 bars from its time on. Graded predictions of finished days are appended to
@@ -55,7 +60,7 @@ from price_history import load_candles
 
 DATA_DIR = gex_stats._DATA_DIR
 SAVE_FILE = os.path.join(DATA_DIR, 'predictions_SPX.jsonl')
-RULES_VERSION = 3                # 2: touch trades, SIZE every 7.5 min; 3: charm drift
+RULES_VERSION = 4                # 2: touch trades, SIZE every 7.5 min; 3: charm drift; 4: day type
 
 HORIZONS = (15, 30, 60)          # minutes
 FIRST_CHECK_MIN = 15             # 9:45: the first 15 min trade the open's orders, not gamma
@@ -64,6 +69,8 @@ GUESS_MIN = 15                   # the no-GEX guess looks at the 15 min before
 TRADE_BASE_EVERY_MIN = 15        # the touch trades' no-level baseline (as tools/odte_level_test.py)
 SESSION_MIN = 390                # 9:30-16:00
 BASE_SESSIONS = 20
+SESSION_BARS = 300               # bars a session needs to count as one
+MIN_USUAL = 10                   # sessions behind a day-long usual range
 STALE_SEC = 900                  # a snapshot older than this isn't "in force"
 
 TOUCH_PTS = 1.0                  # price within this of a level = it got there
@@ -76,6 +83,8 @@ LABEL_MEMORY_SEC = 900           # a strike named in the last 15 min still count
 PIN_TIMES = (270, 300, 330, 360)  # minutes after 9:30: 14:00, 14:30, 15:00, 15:30
 PIN_MIN_DIST = 3.0               # price already this close to the pin: nothing to predict
 CHARM_MIN_MOVE = 2.0             # a close within this of the checkpoint price: undecided
+DAY_TYPE_MIN = 150               # 12:00, the one reading that beat both guesses
+DAY_TYPE_FOUND = '2026-10-30'    # the last day that found it: it can't also test it
 
 NAMED = ('support', 'resistance', 'trapdoor', 'squeeze')
 
@@ -409,6 +418,52 @@ def predict_charm(day: str, bars: list, now: float, data_dir: str = DATA_DIR) ->
     return rows
 
 
+def full_sessions(by_day: dict, before: str | None = None) -> list:
+    """Session dates with enough bars to count, oldest first (only those before `before`)."""
+    return sorted(d for d, b in by_day.items() if len(b) >= SESSION_BARS and (before is None or d < before))
+
+
+def session_range(bars: list, t_open: int, lo: int, hi: int) -> float | None:
+    """The range of minutes lo..hi after 9:30 (None if much of it is missing)."""
+    w = [b for b in bars if t_open + 60 * lo <= b[0] < t_open + 60 * hi]
+    return _range(w) if len(w) >= 0.8 * (hi - lo) else None
+
+
+def usual_range(prior: list, by_day: dict, lo: int, hi: int) -> float | None:
+    """The median of that stretch over the last BASE_SESSIONS of `prior`, oldest first."""
+    vals = [v for d in prior[-BASE_SESSIONS:] if (v := session_range(by_day[d], _open_ts(d), lo, hi)) is not None]
+    return statistics.median(vals) if len(vals) >= MIN_USUAL else None
+
+
+def ran_big(prior: list, by_day: dict) -> bool | None:
+    """Whether the last of `prior` ran bigger than usual, over its whole session."""
+    if not prior:
+        return None
+    last = prior[-1]
+    r, u = session_range(by_day[last], _open_ts(last), 0, SESSION_MIN), usual_range(prior[:-1], by_day, 0, SESSION_MIN)
+    return None if r is None or u is None else r > u
+
+
+def predict_day_type(day: str, bars: list, by_day: dict, snaps: list, now: float) -> list:
+    """The day's one call, at 12:00: all of it known by then, plus the rest of the day's
+    range once the close has passed (it stays None on a half day)."""
+    t_open = _open_ts(day)
+    t0, g = t_open + 60 * DAY_TYPE_MIN, _at(snaps, t_open + 60 * DAY_TYPE_MIN, 'total_gex')
+    if t0 > now or g is None:
+        return []
+    prior = full_sessions(by_day, day)
+    so_far = session_range(bars, t_open, 0, DAY_TYPE_MIN)
+    usual_far = usual_range(prior, by_day, 0, DAY_TYPE_MIN)
+    usual = usual_range(prior, by_day, DAY_TYPE_MIN, SESSION_MIN)
+    if None in (so_far, usual_far, usual):
+        return []
+    rest = session_range(bars, t_open, DAY_TYPE_MIN, SESSION_MIN) if now >= t_open + 60 * SESSION_MIN else None
+    return [{'kind': 'day_type', 't': t0, 'spot': _window(bars, t_open, DAY_TYPE_MIN)[-1][4], 'gex': round(g),
+             'predict': 'bigger' if g < 0 else 'smaller', 'usual': round(usual, 2),
+             'range': None if rest is None else round(rest, 2),
+             'so_far': so_far > usual_far, 'yesterday': ran_big(prior, by_day)}]
+
+
 _oq_today = {'path': None, 'offset': 0, 'tail': '', 'cols': None, 'q': {}}
 _oq_lock = threading.Lock()
 
@@ -579,6 +634,7 @@ def day_rows(day: str, by_day: dict | None = None, now: float | None = None,
             + predict_levels(day, bars, snaps, timeline)
             + predict_pin(day, bars, snaps, snaps0, now)
             + predict_charm(day, bars, now, data_dir)
+            + predict_day_type(day, bars, by_day, snaps, now)
             + predict_trades(day, bars, trade_levels(day, bars, by_day, heat, timeline, snaps, snaps0),
                              option_quotes(day, data_dir), now))
     for r in rows:
@@ -605,6 +661,8 @@ def grade(r: dict, h: int | None = None):
         return r.get('nearer')
     if k == 'charm':
         return None if r.get('up') is None else r['up'] == (r['predict'] == 'up')
+    if k == 'day_type':
+        return None if r.get('range') is None else (r['range'] > r['usual']) == (r['predict'] == 'bigger')
     return None
 
 
@@ -632,6 +690,10 @@ def status(r: dict, now: float) -> str:
         if r.get('close') is None:
             return 'pending'
         return 'undecided' if r.get('up') is None else ('hit' if grade(r) else 'miss')
+    if k == 'day_type':
+        if r.get('range') is None:
+            return 'pending' if now < r['t'] + 60 * (SESSION_MIN - DAY_TYPE_MIN) else 'undecided'
+        return 'hit' if grade(r) else 'miss'
     return 'pending' if r.get('nearer') is None else ('hit' if r['nearer'] else 'miss')
 
 
@@ -668,6 +730,7 @@ def summarize(rows: list) -> list:
     cards = []
     by = lambda kind: [r for r in rows if r['kind'] == kind]
     days = lambda rs: len({r['day'] for r in rs})
+    pct = lambda a, b: f'{round(100 * a / b)}%' if b else '—'
 
     for kind, title, says in (
             ('size_regime', 'Size · regime',
@@ -704,6 +767,36 @@ def summarize(rows: list) -> list:
                       'vs': 'no GEX: the last 15 min moved more than usual → the next 15 / 30 / 60 will too',
                       'cols': cols, 'detail': detail, 'days': days(rs)})
 
+    # day type: one call a day, scored only on the days after it was found. As in
+    # tools/day_type_test.py, a day counts once both guesses can call it too
+    rs = [r for r in by('day_type') if r.get('range') is not None and r.get('yesterday') is not None]
+    was = lambda r: r['range'] > r['usual']
+
+    def day_score(sub):
+        said = [r['predict'] == 'bigger' for r in sub]
+        return {**_rate(sum(s == was(r) for s, r in zip(said, sub)), len(sub)),
+                **_fair(list(zip(said, map(was, sub)))),
+                'so_far': _fair([(r['so_far'], was(r)) for r in sub])['rate'],
+                'yesterday': _fair([(r['yesterday'], was(r)) for r in sub])['rate']}
+
+    def day_split(sub):
+        neg, pos = [was(r) for r in sub if r['gex'] < 0], [was(r) for r in sub if r['gex'] >= 0]
+        return (f'rest of day bigger {pct(sum(neg), len(neg))} of negative days (n {len(neg)}) '
+                f'vs {pct(sum(pos), len(pos))} of positive (n {len(pos)})')
+
+    new, found = [r for r in rs if r['day'] > DAY_TYPE_FOUND], [r for r in rs if r['day'] <= DAY_TYPE_FOUND]
+    n_, f_ = day_score(new), day_score(found)
+    detail = f'new days so far: {n_["hits"]} right of {n_["n"]}' + (f' · {day_split(new)}' if new else '')
+    if f_['rate'] is not None:
+        detail += (f' · the {f_["n"]} days it was found on, which can\'t test it: fair {f_["rate"]} ±{f_["ci"]} vs '
+                   f'{f_["so_far"]} (day so far) and {f_["yesterday"]} (yesterday), {day_split(found)}')
+    cards.append({'key': 'day_type', 'title': 'Day type · noon net GEX',
+                  'says': 'At 12:00 net GEX negative → the rest of the day runs bigger than usual; positive → smaller',
+                  'vs': 'no GEX, the better of: the day so far ran bigger than usual → so will the rest; yesterday did → so will today',
+                  'cols': [{**n_, 'label': 'new days only',
+                            'base': max((x for x in (n_['so_far'], n_['yesterday']) if x is not None), default=None)}],
+                  'detail': detail, 'days': days(new)})
+
     rs = by('level')
     cols = []
     for h in HORIZONS:
@@ -713,7 +806,6 @@ def summarize(rows: list) -> list:
     dec = [r for r in rs if r.get('first')]
     pos = [r for r in dec if r['gex'] > 0]
     neg = [r for r in dec if r['gex'] <= 0]
-    pct = lambda a, b: f'{round(100 * a / b)}%' if b else '—'
     detail = (f'positive-GEX levels held {pct(sum(r["first"] == "hold" for r in pos), len(pos))} (n {len(pos)})'
               f' · negative-GEX levels broke {pct(sum(r["first"] == "break" for r in neg), len(neg))} (n {len(neg)})'
               f' · undecided after 60 min: {len(rs) - len(dec)}')
