@@ -641,6 +641,20 @@ def _rate(hits: int, n: int) -> dict:
             'ci': None if p is None else round(196 * (p * (1 - p) / n) ** 0.5)}
 
 
+def _fair(pairs: list) -> dict:
+    """Fair score of (said bigger, was bigger) pairs: the hit rate on the bigger moves and on
+    the smaller ones, averaged. Always saying "bigger" scores 50 however big a stretch runs
+    (signed_gex_test.py: moves ran bigger ~70% of the time 10/14-10/30, which a plain hit
+    rate pays for). No score until both kinds of move have happened."""
+    big = [said for said, was in pairs if was]
+    small = [not said for said, was in pairs if not was]
+    if not big or not small:
+        return {'rate': None, 'ci': None}
+    a, b = sum(big) / len(big), sum(small) / len(small)
+    return {'rate': round(50 * (a + b)),
+            'ci': round(98 * (a * (1 - a) / len(big) + b * (1 - b) / len(small)) ** 0.5)}
+
+
 def _majority(outcomes: list) -> int | None:
     """% a guess without GEX scores: always the more common outcome of these."""
     if not outcomes:
@@ -668,8 +682,11 @@ def summarize(rows: list) -> list:
             guess = [(r['prev'][0] > r['prev'][1]) == (v[0] > v[1]) for r, v in g]
             # where the two disagree, who was right
             split = [grade(r, h) for r, v in g if (r['prev'][0] > r['prev'][1]) != (r['predict'] == 'bigger')]
-            cols.append({'label': f'{h} min', **_rate(hits, len(g)),
-                         'base': round(100 * sum(guess) / len(guess)) if guess else None,
+            fair = _fair([(r['predict'] == 'bigger', v[0] > v[1]) for r, v in g])
+            cols.append({'label': f'{h} min', **_rate(hits, len(g)), **fair,
+                         'base': _fair([(r['prev'][0] > r['prev'][1], v[0] > v[1]) for r, v in g])['rate'],
+                         'plain': _rate(hits, len(g))['rate'], 'plain_base': round(100 * sum(guess) / len(guess)) if guess else None,
+                         'bigger': round(100 * sum(v[0] > v[1] for _, v in g) / len(g)) if g else None,
                          'split': _rate(sum(split), len(split))})
         ratio = lambda neg: [v[0] / v[1] for r in rs for v in [(r.get('h') or {}).get('30')]
                              if v and v[1] and (r['gex'] < 0) == neg]
@@ -680,6 +697,9 @@ def summarize(rows: list) -> list:
         sp = cols[1]['split']
         if sp['n']:
             detail += f' · when GEX and recent moves disagreed, GEX was right {sp["rate"]}% (n {sp["n"]}, 30 min)'
+        c30 = cols[1]
+        if c30['plain'] is not None:
+            detail += f' · plain hit rate {c30["plain"]}% vs {c30["plain_base"]}% (30 min), with moves bigger than usual {c30["bigger"]}% of the time'
         cards.append({'key': kind, 'title': title, 'says': says,
                       'vs': 'no GEX: the last 15 min moved more than usual → the next 15 / 30 / 60 will too',
                       'cols': cols, 'detail': detail, 'days': days(rs)})

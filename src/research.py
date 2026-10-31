@@ -50,6 +50,8 @@ TOOLS = [
     ('charm_signal_test', VENV),
     ('level_move_test', VENV),
     ('signed_gex_test', VENV),
+    ('level_growth_test', VENV),
+    ('day_type_test', VENV),
     ('build_move_panel', VENV),
     ('move_model_test', SYSTEM),
     ('turning_point_test', SYSTEM),
@@ -59,7 +61,8 @@ TOOLS = [
 
 # Each of these ends with a RESULT line: tests run, how many pass by chance, what passed.
 # Their numbers drift every week; a pass appearing or going is what's worth reading.
-TESTS = ('flow_alert_test', 'tick_flow_test', 'charm_signal_test', 'level_move_test', 'signed_gex_test',
+TESTS = ('flow_alert_test', 'tick_flow_test', 'charm_signal_test', 'level_move_test', 'signed_gex_test', 'level_growth_test',
+         'day_type_test',
          'move_model_test', 'turning_point_test', 'odte_edge_test')
 RESULT = re.compile(r'^RESULT: (\d+) tests; about ([\d.]+) by chance; passed: (.*)$', re.M)
 
@@ -79,6 +82,8 @@ HEADLINES = {
     'move_model_test': (r'^== Part [12]:', r'^target ', r'^\s*(big_15|up_15|up_60)\s+\d+\.\d%'),
     'turning_point_test': (r'new-extreme events', r'^holds \d', r'^(holds|turn): walk', r'edge over clock',
                            r'most confident 10%', r'within \d+ pts of any level'),
+    'level_growth_test': (r'^\d+ days ', r'^OI changed', r"^the page's appearing", r'^\s+events\s', r'^\s+(appear|grow|still|volume|bought|sold)\b'),
+    'day_type_test': (r'^\d+ days ', r'^\s+at\s+reading', r'^\s+(9:45|10:00|10:30|12:00)\s'),
     'odte_edge_test': (r'^OPTION PRICES', r'^[BE]\. ', r'model, every 5 min'),
     'odte_level_test': (r'level touches over',),
 }

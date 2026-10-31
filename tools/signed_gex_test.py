@@ -17,7 +17,7 @@ and points the same way in both halves of the days:
 
   size    the scoreboard's Size · GEX at price, same moments and rule: does signed or flow
           beat oi? Scored on balanced accuracy, the hit rate on the bigger moves and on the
-          smaller ones averaged: moves ran bigger than usual ~70% of the time in 2026-10, so
+          smaller ones averaged: moves ran bigger than usual ~70% of the time 10/14-10/30, so
           a plain hit rate mostly rewards saying "bigger". Within-day rank correlation below
           it: does the reading rank a day's moments, or only tell one day from another?
   charm   the dealers' 0DTE charm flow at price, BUY -> SPX up over the next 15 / 30 / 60 min
@@ -89,9 +89,10 @@ def charm_flow(k, pos, iv, T, spot) -> float:
 
 def load_bars(day: str) -> dict:
     b = pd.read_csv(gex_stats.day_file(f'option_bars_SPX_{day}.csv'), dtype={'symbol': str},
-                    usecols=['time', 'symbol', 'expiry', 'strike', 'side', 'gamma', 'iv', 'oi'])
+                    usecols=['time', 'symbol', 'expiry', 'strike', 'side', 'gamma', 'iv', 'oi', 'volume'])
     wide = lambda c: b.pivot_table(index='time', columns='symbol', values=c, aggfunc='last').sort_index().ffill(limit=BAR_FILL_MIN)
     return {'gamma': wide('gamma'), 'iv': wide('iv'), 'oi': wide('oi'),
+            'volume': b.pivot_table(index='time', columns='symbol', values='volume', aggfunc='last').sort_index().ffill(),
             'meta': b.groupby('symbol')[['expiry', 'strike', 'side']].last()}
 
 

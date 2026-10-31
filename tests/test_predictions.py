@@ -88,6 +88,26 @@ def test_size_vs_usual_and_no_gex_guess():
     assert P._at([(T0, {"total_gex": "1"})], T0 + P.STALE_SEC + 1, "total_gex") is None
 
 
+def test_fair_score_gives_always_saying_bigger_no_credit():
+    # bigger 8 times in 10: "always bigger" hits 80% plain, 50 fair
+    pairs = [(True, True)] * 8 + [(True, False)] * 2
+    assert P._fair(pairs)["rate"] == 50
+    # right on all the big moves and half the small ones
+    assert P._fair([(True, True)] * 8 + [(False, False), (True, False)])["rate"] == 75
+    assert P._fair([(True, True)] * 3) == {"rate": None, "ci": None}, "only one kind of move yet"
+
+
+def test_size_card_shows_the_fair_score_and_keeps_the_plain_one():
+    h = {"15": [9, 5], "30": [9, 5], "60": [9, 5]}
+    small = {"15": [1, 5], "30": [1, 5], "60": [1, 5]}
+    rows = [{"kind": "size_price", "day": DAY, "gex": -1, "predict": "bigger", "h": h, "prev": [9, 5]} for _ in range(8)]
+    rows += [{"kind": "size_price", "day": DAY, "gex": -1, "predict": "bigger", "h": small, "prev": [1, 5]} for _ in range(2)]
+    col = next(c for c in P.summarize(rows) if c["key"] == "size_price")["cols"][0]
+    assert col["plain"] == 80 and col["rate"] == 50 and col["bigger"] == 80
+    assert col["base"] == 100 and col["plain_base"] == 100, "the guess was right every time"
+    assert col["n"] == 10 and col["ci"] == 0
+
+
 def test_size_pending_today():
     bars = bars_from([100] * 20, wick=0)
     base = {(m, h): 5.0 for h in P.HORIZONS for m in range(0, 391, 15)}
