@@ -3364,13 +3364,13 @@
         });
 
         // ── Prediction scoreboard (predictions.py) ──────────────────────────
-        // Every 15 min the app writes down what GEX predicts, then grades it against SPX, over
-        // every recorded day and today live. Each hit rate sits next to the score of a guess
-        // that doesn't use GEX, so the colour says whether GEX added anything.
+        // Every minute the app writes down what GEX and flow predict, then grades it against SPX,
+        // over every recorded day and today live. Each hit rate sits next to the score of a guess
+        // that doesn't use them, so the colour says whether they added anything.
         let _pred = null;
         const PRED_NAME = { size_regime: 'SIZE · regime', size_price: 'SIZE · GEX at price', level: 'LEVEL',
                             run: 'BREAK', pin_true: 'PIN · True Pin', pin_0dte: 'PIN · 0DTE pin', trade: 'TOUCH TRADE',
-                            charm: 'CHARM', day_type: 'DAY TYPE' };
+                            charm: 'CHARM', day_type: 'DAY TYPE', flow: 'FLOW' };
         const PRED_STATUS = { hit: 'right', miss: 'wrong', pending: 'pending', undecided: 'undecided', comparison: 'comparison' };
         const predMoney = v => { const a = Math.abs(v);
             return (v < 0 ? '-' : '+') + (a >= 1e9 ? (a / 1e9).toFixed(1) + 'B' : a >= 1e6 ? (a / 1e6).toFixed(0) + 'M' : (a / 1e3).toFixed(0) + 'K'); };
@@ -3386,11 +3386,11 @@
             panel.className = 'chart-div pred-panel';
             panel.id = 'pred-panel';
             panel.innerHTML = `
-                <div class="pred-intro">Every 7.5 minutes the app writes down what GEX predicts, then grades it against SPX once the time is up,
-                    over every recorded session and today live. Each hit rate is next to what a guess <b>without</b> GEX scored on the same moments:
-                    <span style="color:#00ff88">green</span> = GEX beat it by more than the ±, white = no better, <span style="color:#ff5c6c">red</span> = worse,
-                    grey = too few yet. Predictions in one session overlap, so read the ± as a minimum.
-                    The Size and Day type rows show a <b>fair score</b>: the hit rate on the bigger moves and on the smaller ones, averaged, so saying "bigger" through a busy stretch scores 50, not the share of big moves.
+                <div class="pred-intro">Every minute the app writes down what GEX and options flow predict, then grades it against SPX once the time is up,
+                    over every recorded session and today live. Each hit rate is next to what a guess <b>without</b> them scored on the same moments:
+                    <span style="color:#00ff88">green</span> = it beat the guess by more than the ±, white = no better, <span style="color:#ff5c6c">red</span> = worse,
+                    grey = too few yet. Calls a minute apart overlap, so the Size and Flow ± is counted in days, and those rows stay grey until 10 sessions.
+                    The Size, Day type and Flow rows show a <b>fair score</b>: the hit rate on the bigger moves and on the smaller ones (Flow: up and down), averaged, so saying "bigger" through a busy stretch scores 50, not the share of big moves.
                     Day type is one call a day, and only days after it was found count.</div>
                 <div class="pred-scroll"><table class="pred-table">
                     <thead><tr><th>PREDICTION</th><th>WHAT IT SAYS · COMPARED WITH</th><th>15 MIN</th><th>30 MIN</th><th>60 MIN</th></tr></thead>
@@ -3406,10 +3406,11 @@
             if (!c || c.rate == null) return `<td${span ? ' colspan="3"' : ''} class="pred-sub">—</td>`;
             const edge = c.base == null ? null : c.rate - c.base;
             const margin = Math.max(c.ci || 0, 2);
-            const cls = c.n < 30 ? 'few' : edge == null ? '' : edge > margin ? 'good' : edge < -margin ? 'bad' : '';
+            const few = c.few ?? c.n < 30;
+            const cls = few ? 'few' : edge == null ? '' : edge > margin ? 'good' : edge < -margin ? 'bad' : '';
             const v = x => c.pnl && x > 0 ? `+${x}` : `${x}`;     // touch trades: average P&L %, signed
             return `<td${span ? ' colspan="3"' : ''}><div class="pred-rate ${cls}">${v(c.rate)}%</div>
-                <div class="pred-sub">${span ? c.label + ' · ' : ''}${c.pnl ? 'avg P&L · ' : ''}${c.base != null ? `vs ${v(c.base)}% · ` : ''}n ${c.n} ±${c.ci}${c.n < 30 ? ' · too few yet' : ''}</div></td>`;
+                <div class="pred-sub">${span || c.named ? c.label + ' · ' : ''}${c.pnl ? 'avg P&L · ' : ''}${c.base != null ? `vs ${v(c.base)}% · ` : ''}n ${c.n}${c.days ? ` over ${c.days} day${c.days === 1 ? '' : 's'}` : ''}${c.ci != null ? ` ±${c.ci}` : ''}${few ? ' · too few yet' : ''}</div></td>`;
         }
 
         function predText(r) {
@@ -3438,6 +3439,11 @@
                     return `dealers' 0DTE charm flow ${r.flow >= 0 ? 'BUY' : 'SELL'} ${predMoney(Math.abs(r.flow)).slice(1)}/hr at ${r.spot.toFixed(1)}`
                         + ` → closes ${r.predict === 'up' ? 'higher' : 'lower'}` + (r.pull != null ? ` · pull ${r.pull}` : '')
                         + (r.close != null ? ` · closed ${r.close.toFixed(1)}` : '');
+                case 'flow': {
+                    const f = r.flow['5'], v = r.h['5'];
+                    return `customers net ${f >= 0 ? 'bought' : 'sold'} ${predMoney(f).slice(1)} of 0DTE delta, last 5 min → SPX next 5 min ${r.predict}`
+                        + (v != null ? ` · moved ${v > 0 ? '+' : ''}${v.toFixed(1)}` : '');
+                }
                 case 'day_type':
                     return `net GEX ${predMoney(gexU(r.gex, r.spot))} at noon → rest of the day ${r.predict} than the usual ${r.usual.toFixed(1)} pts`
                         + (r.range != null ? ` · ran ${r.range.toFixed(1)}` : '');

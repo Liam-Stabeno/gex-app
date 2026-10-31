@@ -120,7 +120,7 @@ def size_rows(day: str, bars: list, base: dict, tl: dict) -> list:
     t_open = P._open_ts(day)
     tt = {v: [x[0] for x in tl[v]] for v in VARIANTS}
     rows = []
-    for m in P._check_times(min(HORIZONS)):
+    for m in P._check_times(min(HORIZONS), 7.5):
         if m >= CUTOFF_MIN:
             continue
         t0 = t_open + 60 * m

@@ -1,10 +1,10 @@
 """
-Prediction scoreboard: does GEX call SPX's next move?
+Prediction scoreboard: does GEX, or options flow, call SPX's next move?
 
-Every 7.5 minutes of the session the app writes down a few specific predictions from the
-GEX in force at that moment, then grades each one once its time is up, against SPX
-1-minute bars. It runs back over every recorded day and on today live, so the page shows
-a hit rate for each prediction next to what a guess without GEX would score.
+Every minute of the session the app writes down a few specific predictions from the GEX
+and the flow in force at that moment, then grades each one once its time is up, against
+SPX 1-minute bars. It runs back over every recorded day and on today live, so the page
+shows a hit rate for each prediction next to what a guess without them would score.
 
 SIZE · REGIME    net GEX (all expirations) negative -> the next 15 / 30 / 60 min range is
                  bigger than usual; positive -> smaller. Usual = the median range of that
@@ -36,6 +36,12 @@ DAY TYPE         12:00, one call a day: net GEX negative -> the rest of the day'
                  over the sessions before. Against two guesses without GEX: the day so far ran
                  bigger than usual, and yesterday did. tools/day_type_test.py found it on the
                  days to DAY_TYPE_FOUND, so only the days after count as its score.
+FLOW             customers net bought 0DTE delta over the last 1 / 5 / 15 min (the page's
+                 Δ FLOW) -> SPX goes up over the next 1 / 5 / 15 min; net sold -> down.
+                 Against SPX's own last 1 / 5 / 15 min carrying on.
+
+SIZE and FLOW calls a minute apart overlap and say much the same thing, so their ± is
+counted in days (_fair_days), and a card needs MIN_DAYS sessions before its colour counts.
 
 No prediction looks ahead: each uses the latest snapshot at or before its time, and the
 bars from its time on. Graded predictions of finished days are appended to
@@ -60,11 +66,14 @@ from price_history import load_candles
 
 DATA_DIR = gex_stats._DATA_DIR
 SAVE_FILE = os.path.join(DATA_DIR, 'predictions_SPX.jsonl')
-RULES_VERSION = 4                # 2: touch trades, SIZE every 7.5 min; 3: charm drift; 4: day type
+RULES_VERSION = 5                # 2: touch trades; 3: charm drift; 4: day type; 5: SIZE every minute, flow
 
 HORIZONS = (15, 30, 60)          # minutes
 FIRST_CHECK_MIN = 15             # 9:45: the first 15 min trade the open's orders, not gamma
-CHECK_EVERY_MIN = 7.5            # on the minute bars: 8 / 7 min apart (9:45, 9:53, 10:00, ...)
+CHECK_EVERY_MIN = 1              # (7.5 until rules v5)
+EVERY_MINUTE = ('size_regime', 'size_price', 'flow')
+LIST_EVERY_MIN = 15              # today's list shows those this often: they'd bury the rest
+MIN_DAYS = 10                    # sessions before a card counted in days means anything
 GUESS_MIN = 15                   # the no-GEX guess looks at the 15 min before
 TRADE_BASE_EVERY_MIN = 15        # the touch trades' no-level baseline (as tools/odte_level_test.py)
 SESSION_MIN = 390                # 9:30-16:00
@@ -85,6 +94,7 @@ PIN_MIN_DIST = 3.0               # price already this close to the pin: nothing 
 CHARM_MIN_MOVE = 2.0             # a close within this of the checkpoint price: undecided
 DAY_TYPE_MIN = 150               # 12:00, the one reading that beat both guesses
 DAY_TYPE_FOUND = '2026-10-30'    # the last day that found it: it can't also test it
+FLOW_LOOKS = FLOW_HORIZONS = (1, 5, 15)     # minutes of flow, minutes ahead
 
 NAMED = ('support', 'resistance', 'trapdoor', 'squeeze')
 
@@ -148,11 +158,11 @@ def _range(bars: list) -> float:
     return max(b[2] for b in bars) - min(b[3] for b in bars)
 
 
-def _check_times(horizon: int) -> list:
-    """Minutes after 9:30 to predict at: every CHECK_EVERY_MIN from FIRST_CHECK_MIN, rounded
-    to the minute, leaving room for `horizon`."""
+def _check_times(horizon: int, every: float = CHECK_EVERY_MIN) -> list:
+    """Minutes after 9:30 to predict at: `every` apart from FIRST_CHECK_MIN, rounded to the
+    minute, leaving room for `horizon`."""
     out, n = [], 0
-    while (m := FIRST_CHECK_MIN + int(CHECK_EVERY_MIN * n + 0.5)) <= SESSION_MIN - horizon:
+    while (m := FIRST_CHECK_MIN + int(every * n + 0.5)) <= SESSION_MIN - horizon:
         out.append(m)
         n += 1
     return out
@@ -418,6 +428,51 @@ def predict_charm(day: str, bars: list, now: float, data_dir: str = DATA_DIR) ->
     return rows
 
 
+def flow_minutes(day: str, data_dir: str = DATA_DIR) -> dict:
+    """{minute epoch: 0DTE delta customers bought in it, $} from the day's Δ FLOW, which saves
+    a running total (delta_flow.py; tools/rebuild_delta_flow.py for the days before it)."""
+    path = day_file(f'delta_flow_ticks_{day}.json', data_dir)
+    if not path:
+        return {}
+    with open_text(path) as f:
+        points = json.load(f).get('points', {})
+    out = {}
+    for key in ('0dte_call', '0dte_put'):
+        prev = 0.0
+        for p in points.get(key, []):
+            out[p['time']] = out.get(p['time'], 0.0) + p['value'] - prev
+            prev = p['value']
+    return out
+
+
+def predict_flow(day: str, bars: list, flow: dict, now: float) -> list:
+    """Every minute: the flow over FLOW_LOOKS finished minutes, SPX's own move over the same
+    ones, and its move over FLOW_HORIZONS from there (None while still to come)."""
+    rows, t_open = [], _open_ts(day)
+    if not flow:
+        return rows
+    close = {b[0]: b[4] for b in bars}
+    for m in _check_times(min(FLOW_HORIZONS)):
+        t0 = t_open + 60 * m
+        if t0 > now:
+            break
+        c0 = close.get(t0 - 60)                           # the last finished minute
+        if c0 is None:
+            continue
+        got, past, h_out = {}, {}, {}
+        for n in FLOW_LOOKS:
+            got[str(n)] = round(sum(flow.get(t0 - 60 * i, 0.0) for i in range(1, n + 1)))
+            c = close.get(t0 - 60 * (n + 1))
+            past[str(n)] = None if c is None else round(c0 - c, 2)
+        for h in FLOW_HORIZONS:
+            c = close.get(t0 + 60 * (h - 1))
+            h_out[str(h)] = None if c is None or t0 + 60 * h > now else round(c - c0, 2)
+        f = got['5']
+        rows.append({'kind': 'flow', 't': t0, 'spot': c0, 'flow': got, 'past': past, 'h': h_out,
+                     'predict': ('up' if f > 0 else 'down') if f else None})
+    return rows
+
+
 def full_sessions(by_day: dict, before: str | None = None) -> list:
     """Session dates with enough bars to count, oldest first (only those before `before`)."""
     return sorted(d for d, b in by_day.items() if len(b) >= SESSION_BARS and (before is None or d < before))
@@ -635,6 +690,7 @@ def day_rows(day: str, by_day: dict | None = None, now: float | None = None,
             + predict_pin(day, bars, snaps, snaps0, now)
             + predict_charm(day, bars, now, data_dir)
             + predict_day_type(day, bars, by_day, snaps, now)
+            + predict_flow(day, bars, flow_minutes(day, data_dir), now)
             + predict_trades(day, bars, trade_levels(day, bars, by_day, heat, timeline, snaps, snaps0),
                              option_quotes(day, data_dir), now))
     for r in rows:
@@ -663,6 +719,9 @@ def grade(r: dict, h: int | None = None):
         return None if r.get('up') is None else r['up'] == (r['predict'] == 'up')
     if k == 'day_type':
         return None if r.get('range') is None else (r['range'] > r['usual']) == (r['predict'] == 'bigger')
+    if k == 'flow':
+        v = (r.get('h') or {}).get(str(h))
+        return None if not v else (v > 0) == (r['predict'] == 'up')
     return None
 
 
@@ -694,6 +753,11 @@ def status(r: dict, now: float) -> str:
         if r.get('range') is None:
             return 'pending' if now < r['t'] + 60 * (SESSION_MIN - DAY_TYPE_MIN) else 'undecided'
         return 'hit' if grade(r) else 'miss'
+    if k == 'flow':                                       # the last 5 min, called on the next 5
+        v = r['h'].get('5')
+        if v is None:
+            return 'pending' if now - r['t'] < 60 * 7 else 'undecided'
+        return 'hit' if grade(r, 5) else 'miss' if v else 'undecided'
     return 'pending' if r.get('nearer') is None else ('hit' if r['nearer'] else 'miss')
 
 
@@ -715,6 +779,29 @@ def _fair(pairs: list) -> dict:
     a, b = sum(big) / len(big), sum(small) / len(small)
     return {'rate': round(50 * (a + b)),
             'ci': round(98 * (a * (1 - a) / len(big) + b * (1 - b) / len(small)) ** 0.5)}
+
+
+def _fair_days(calls: list) -> dict:
+    """_fair of (day, said, was) calls, with its ± counted in days: a minute apart they overlap,
+    so a ± from the number of calls would shrink with no new information. It comes from the
+    score leaving out each day in turn (a jackknife)."""
+    tally = {}                                            # day -> [right, all] on each kind of move
+    for day, said, was in calls:
+        t = tally.setdefault(day, [0, 0, 0, 0])
+        t[0 if was else 2] += said == was
+        t[1 if was else 3] += 1
+    score = lambda t: 50 * (t[0] / t[1] + t[2] / t[3]) if t[1] and t[3] else None
+    total = [sum(x) for x in zip(*tally.values())] or [0, 0, 0, 0]
+    out = {'rate': None, 'ci': None, 'days': len(tally), 'few': len(tally) < MIN_DAYS}
+    full = score(total)
+    if full is None:
+        return out
+    left = [s for t in tally.values() if (s := score([a - b for a, b in zip(total, t)])) is not None]
+    out['rate'] = round(full)
+    if len(left) > 1:
+        mean = sum(left) / len(left)
+        out['ci'] = round(1.96 * ((len(left) - 1) / len(left) * sum((s - mean) ** 2 for s in left)) ** 0.5)
+    return out
 
 
 def _majority(outcomes: list) -> int | None:
@@ -745,9 +832,9 @@ def summarize(rows: list) -> list:
             guess = [(r['prev'][0] > r['prev'][1]) == (v[0] > v[1]) for r, v in g]
             # where the two disagree, who was right
             split = [grade(r, h) for r, v in g if (r['prev'][0] > r['prev'][1]) != (r['predict'] == 'bigger')]
-            fair = _fair([(r['predict'] == 'bigger', v[0] > v[1]) for r, v in g])
+            fair = _fair_days([(r['day'], r['predict'] == 'bigger', v[0] > v[1]) for r, v in g])
             cols.append({'label': f'{h} min', **_rate(hits, len(g)), **fair,
-                         'base': _fair([(r['prev'][0] > r['prev'][1], v[0] > v[1]) for r, v in g])['rate'],
+                         'base': _fair_days([(r['day'], r['prev'][0] > r['prev'][1], v[0] > v[1]) for r, v in g])['rate'],
                          'plain': _rate(hits, len(g))['rate'], 'plain_base': round(100 * sum(guess) / len(guess)) if guess else None,
                          'bigger': round(100 * sum(v[0] > v[1] for _, v in g) / len(g)) if g else None,
                          'split': _rate(sum(split), len(split))})
@@ -796,6 +883,20 @@ def summarize(rows: list) -> list:
                   'cols': [{**n_, 'label': 'new days only',
                             'base': max((x for x in (n_['so_far'], n_['yesterday']) if x is not None), default=None)}],
                   'detail': detail, 'days': days(new)})
+
+    # flow: both kinds of move scored alike, so a falling market gives "sold" nothing
+    rs = by('flow')
+    for n in map(str, FLOW_LOOKS):
+        cols = []
+        for h in map(str, FLOW_HORIZONS):
+            g = [(r['day'], r['flow'][n] > 0, r['past'][n] > 0, r['h'][h] > 0) for r in rs
+                 if r['flow'][n] and r['past'][n] and r['h'][h]]
+            cols.append({'label': f'next {h} min', 'named': True, 'n': len(g),
+                         **_fair_days([(d, f, up) for d, f, _, up in g]),
+                         'base': _fair_days([(d, p, up) for d, _, p, up in g])['rate']})
+        cards.append({'key': f'flow_{n}', 'title': f'Flow · last {n} min',
+                      'says': f'Customers net bought 0DTE delta over the last {n} min → SPX goes up next; net sold → down',
+                      'vs': f"no flow: SPX's own last {n} min carries on", 'cols': cols, 'detail': '', 'days': days(rs)})
 
     rs = by('level')
     cols = []
@@ -994,6 +1095,14 @@ def _save_in_background():
 _today = {'at': 0.0, 'day': None, 'rows': []}
 
 
+def _listed(rows: list, now: float) -> list:
+    """Today's list, newest first: not the trades' baseline, and the calls made every minute
+    only every LIST_EVERY_MIN, or they'd bury the levels and pins."""
+    show = lambda r: not (r['kind'] == 'trade' and r['level'] == 'none') and (
+        r['kind'] not in EVERY_MINUTE or not (r['t'] - _open_ts(r['day'])) % (60 * LIST_EVERY_MIN))
+    return sorted((dict(r, status=status(r, now)) for r in rows if show(r)), key=lambda r: -r['t'])
+
+
 def summary(now: float | None = None) -> dict:
     """The page's scoreboard: cards over saved days + today, and today's predictions."""
     now = now or time.time()
@@ -1010,10 +1119,8 @@ def summary(now: float | None = None) -> dict:
             rows = []
         _today.update(at=now, day=today, rows=rows)
     live = _today['rows']
-    listed = sorted((dict(r, status=status(r, now)) for r in live
-                     if not (r['kind'] == 'trade' and r['level'] == 'none')), key=lambda r: -r['t'])
     return {'rules': RULES_VERSION, 'cards': summarize(saved + live),
             'days': len({r['day'] for r in saved + live}), 'building': _building.is_set(),
-            'today': listed[:80],
+            'today': _listed(live, now)[:80],
             'settings': {'touch': TOUCH_PTS, 'arm': ARM_PTS, 'break': BREAK_PTS, 'hold': HOLD_PTS,
                          'run': RUN_PTS, 'base_sessions': BASE_SESSIONS}}
