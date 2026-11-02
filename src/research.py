@@ -53,6 +53,14 @@ TOOLS = [
     ('signed_gex_test', VENV),
     ('level_growth_test', VENV),
     ('day_type_test', VENV),
+    ('daily_bias_test', VENV),
+    ('intraday_pattern_test', VENV),
+    ('cross_asset_test', VENV),
+    ('gamma_path_test', VENV),
+    ('size_stack_test', VENV),
+    ('es_micro_test', VENV),
+    ('option_surface_test', VENV),
+    ('all_signals_model', SYSTEM),
     ('build_move_panel', VENV),
     ('move_model_test', SYSTEM),
     ('turning_point_test', SYSTEM),
@@ -63,7 +71,8 @@ TOOLS = [
 # Each of these ends with a RESULT line: tests run, how many pass by chance, what passed.
 # Their numbers drift every week; a pass appearing or going is what's worth reading.
 TESTS = ('flow_alert_test', 'tick_flow_test', 'flow_lead_test', 'charm_signal_test', 'level_move_test', 'signed_gex_test', 'level_growth_test',
-         'day_type_test',
+         'day_type_test', 'daily_bias_test', 'intraday_pattern_test', 'cross_asset_test', 'gamma_path_test', 'size_stack_test', 'es_micro_test',
+         'option_surface_test', 'all_signals_model',
          'move_model_test', 'turning_point_test', 'odte_edge_test')
 RESULT = re.compile(r'^RESULT: (\d+) tests; about ([\d.]+) by chance; passed: (.*)$', re.M)
 
@@ -87,6 +96,14 @@ HEADLINES = {
                            r'most confident 10%', r'within \d+ pts of any level'),
     'level_growth_test': (r'^\d+ days ', r'^OI changed', r"^the page's appearing", r'^\s+events\s', r'^\s+(appear|grow|still|volume|bought|sold)\b'),
     'day_type_test': (r'^\d+ days ', r'^\s+at\s+reading', r'^\s+(9:45|10:00|10:30|12:00)\s'),
+    'daily_bias_test': (r'^\d+ days ', r'^since \d{4}', r'^\s+.+ all [+-][\d.]+\s+since \d{4}', r'^placebo', r'^FDR'),
+    'intraday_pattern_test': (r'ES sessions', r'^bars shuffled', r'^placebo', r'^FDR'),
+    'cross_asset_test': (r'^\d min bars', r'on the wrong day', r'^placebo', r'^FDR'),
+    'gamma_path_test': (r'SPX sessions', r'^share of moments', r'open to 15:30 -> close, .*both', r'on the wrong day', r'^placebo', r'^FDR'),
+    'size_stack_test': (r'^\s+12:00 net GEX negative', r'^\s+12:00 VIX', r'^placebo', r'^FDR'),
+    'es_micro_test': (r'^\d+ days ', r'^\s+lopsided', r'^placebo', r'^FDR'),
+    'option_surface_test': (r'^\d+ days ', r'^\s+bought at', r'on the wrong day', r'^placebo', r'^FDR'),
+    'all_signals_model': (r'^\d+ days ', r'on the wrong day', r'^\s+\d+ min, .*every call', r'^placebo', r'^FDR'),
     'odte_edge_test': (r'^OPTION PRICES', r'^[BE]\. ', r'model, every 5 min'),
     'odte_level_test': (r'level touches over',),
 }

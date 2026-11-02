@@ -141,7 +141,8 @@ def test_every_tool_exists_and_every_test_prints_its_result():
     for name in research.TESTS:
         assert name in [t for t, _ in research.TOOLS]
         with open(os.path.join(tools, f'{name}.py'), encoding='utf-8') as f:
-            assert 'RESULT: ' in f.read(), name
+            text = f.read()
+        assert 'RESULT: ' in text or 'b.finish(' in text, name      # idea_stats.Board.finish prints it
 
 
 def test_report_text_defaults_to_the_latest_and_skips_the_work_folder(tmp_path):

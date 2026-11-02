@@ -36,6 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import odte_edge_test as E  # noqa: E402  (loads SPX minutes; its main() doesn't run)
 import gex_stats  # noqa: E402  (on the path via odte_edge_test)
+import idea_stats as I  # noqa: E402
 
 TOUCH, APPROACH, LOOKBACK, COOLDOWN = 2.0, 5.0, 10, 15
 ZONES = (2.0, 5.0, 8.0)          # near the level, not only on it: within this many pts, after
@@ -285,7 +286,8 @@ def main():
         g = ev[ev.level == lv]
         if len(g) < 10:
             continue
-        dm = g.groupby('day')['bounce_spx_30'].mean().dropna()
+        b30 = g[['day', 'bounce_spx_30']].dropna()
+        dm = I.weighted(b30['bounce_spx_30'], b30['day'])
         tstat = dm.mean() / (dm.std(ddof=1) / np.sqrt(len(dm))) if len(dm) > 2 and dm.std() > 0 else np.nan
         rows.append({'level': lv, 'touches': len(g), 'days': g.day.nunique(),
                      **{f'bounced at {h}m %': 100 * (g[f'bounce_spx_{h}'] > 0).mean() for h in HOLDS},

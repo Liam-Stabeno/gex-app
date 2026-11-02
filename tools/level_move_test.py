@@ -29,7 +29,9 @@ import pandas as pd
 ROOT = r'C:\Productivity\TradingApp'
 sys.path.insert(0, ROOT + r'\src')
 os.chdir(ROOT)
+sys.path.insert(0, ROOT + r'\tools')
 import charm_map as cm  # noqa: E402
+import idea_stats as I  # noqa: E402
 import gex_stats  # noqa: E402
 import predictions as P  # noqa: E402
 from datetime import datetime  # noqa: E402
@@ -164,17 +166,17 @@ def scan(day, bars, lv_rows, gex_at, net, usual, line_t, lines, es_vol, rng):
 
 
 def ci(df, col):
-    g = df.groupby('day')[col].mean().dropna()
+    x = df[['day', col]].dropna()
+    g = I.weighted(x[col], x['day'])
     return g.mean(), 1.96 * g.std(ddof=1) / len(g) ** 0.5 if len(g) > 1 else float('nan')
 
 
 def vs_fake(s, fake):
     """The level's mean through move at 30 min less its fakes', and the 95% bar over days."""
-    a, _ = ci(s, 'thru_30')
-    b, _ = ci(fake, 'thru_30')
-    j = pd.concat([s.groupby('day')['thru_30'].mean(), -fake.groupby('day')['thru_30'].mean()], axis=1).dropna()
-    d = j.sum(axis=1)
-    return a - b, 1.96 * d.std(ddof=1) / max(len(d), 1) ** 0.5
+    a, b = s[['day', 'thru_30']].dropna(), fake[['day', 'thru_30']].dropna()
+    days = sorted(set(a['day']) | set(b['day']))
+    d = I.weighted(a['thru_30'], a['day'], days) - I.weighted(b['thru_30'], b['day'], days)
+    return d.mean(), 1.96 * d.std(ddof=1) / max(len(d), 1) ** 0.5
 
 
 def line(tag, s, fake=None):
