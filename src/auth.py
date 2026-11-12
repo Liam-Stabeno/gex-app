@@ -147,11 +147,17 @@ def _start_dashboard():
 def main():
     import single_instance
     if not single_instance.acquire('Local\\GEXDashboardReauth'):
-        return                           # a login window is already open
+        # A login window is already open, and it picks up the redirect from this page
+        # too. Exiting without a trace hid 12 prompts on 2026-11-02 behind one unanswered
+        # window. --auto stays quiet: it repeats every 15 min for as long as the login
+        # is lapsed, which would pile up a tab each time over a weekend.
+        if '--auto' not in sys.argv:
+            webbrowser.open(get_auth_url())
+        return
     renew = '--renew' in sys.argv
     print("\n--- Schwab login ---\n")
     if renew:
-        print("Your Schwab login is 6+ days old and lapses at 7 days. Logging in again now")
+        print("Your Schwab login won't last through the next session. Logging in again now")
         print("keeps the dashboard from stopping mid-session.\n")
     elif '--auto' in sys.argv:
         print("Your Schwab login expired, so the dashboard can't get data. Log in to continue.\n")

@@ -97,6 +97,18 @@ def sessions_away(today: str, day: str, path: str = EVENTS_CSV) -> int:
     return n
 
 
+def session_on_or_after(day: date, path: str = EVENTS_CSV) -> date:
+    """`day` if the market opens that day, else the next day it does. Without the
+    calendar only weekends are skipped."""
+    try:
+        holidays = _load_events(path)['holidays']
+    except (OSError, ValueError, KeyError):
+        holidays = set()
+    while day.weekday() >= 5 or day.isoformat() in holidays:
+        day += timedelta(days=1)
+    return day
+
+
 def next_red_days(n: int = 2, now: datetime | None = None, path: str = EVENTS_CSV) -> list:
     """The next n red days: [(date, tags)]. Today counts until its 16:00 close."""
     now = now or datetime.now(ET)

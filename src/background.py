@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from gex import (get_access_token, fetch_option_chain, parse_gex, find_key_levels, get_watch_contracts,
                  TRUE_PIN_WEIGHTS, pick_with_hysteresis, confirmed_pick, sticky_levels, drop_expired,
-                 login_age_days, request_reauth)
+                 login_lapses_at, request_reauth)
 from price_history import fetch_candles, append_candles, append_new, replace_candles, CACHE_DAYS
 import bs
 import charm_map
@@ -305,16 +305,76 @@ def option_history_loop():
             print(f'[history] failed: {e}')
 
 
-LOGIN_RENEW_DAYS = 6   # Schwab logins lapse at 7 days
+LIVE_HISTORY_MIN = 5              # VIX1D's bars are read every this many minutes
+LIVE_HISTORY_LAG = 20             # seconds after a bar ends before asking for it
 
 
-def renew_login_if_old():
-    """Open the Schwab login window when the login is LOGIN_RENEW_DAYS old: run after
-    the close and at startup, so it's renewed before it can lapse mid-session (the
-    2026-10-12 login lapsed at 16:28 ET, 7 days after it was made)."""
-    age = login_age_days()
-    if age is not None and age >= LOGIN_RENEW_DAYS and request_reauth(renew=True):
-        print(f'[auth] Schwab login is {age:.1f} days old (lapses at 7): opened the login window')
+def live_history_due(now: datetime, last) -> int | None:
+    """The 5-minute slot to fetch for at `now`, or None: one fetch per slot, weekdays
+    9:35-16:10 ET, once the bar that just ended has had LIVE_HISTORY_LAG s to arrive."""
+    m = now.hour * 60 + now.minute
+    slot = m // LIVE_HISTORY_MIN
+    into = (m % LIVE_HISTORY_MIN) * 60 + now.second
+    if now.weekday() >= 5 or not 9 * 60 + 35 <= m <= 16 * 60 + 10 or into < LIVE_HISTORY_LAG:
+        return None
+    return slot if (now.date(), slot) != last else None
+
+
+def live_history_loop():
+    """Through the session: today's bars for the symbols Schwab serves for the current day
+    only (market_history.LIVE). The scoreboard compares GEX with VIX1D as the day goes, and
+    until 2026-11-11 these came once, at 17:15, so a day that pass missed was lost."""
+    import market_history
+    last = None
+    while True:
+        time.sleep(15)
+        now = datetime.now(_ET)
+        slot = live_history_due(now, last)
+        if slot is None:
+            continue
+        last = (now.date(), slot)
+        try:
+            market_history.refresh_live()
+        except Exception as e:      # never kill the thread
+            print(f'[live history] failed: {e}')
+
+
+SESSION_JOBS_END = dtime(20, 0)   # the REST passes after the close: 17:15 runs ~2.5 h
+
+
+def login_needed_until(now: datetime) -> datetime:
+    """The end of the next session, which a login must outlast: today's until its 16:00
+    close, then the next trading day's (after Friday's close, Monday's or the Tuesday
+    after a Monday holiday). It runs past the close so that a login renewed at the
+    after-close prompt doesn't lapse a week later, minutes after that day's prompt,
+    with the 17:15 pass still to come."""
+    import key_dates
+    day = now.date() if now.time() < dtime(16, 0) else now.date() + timedelta(days=1)
+    return datetime.combine(key_dates.session_on_or_after(day), SESSION_JOBS_END, _ET)
+
+
+def login_warning(now: datetime | None = None) -> str | None:
+    """Why the Schwab login needs renewing, or None while it outlasts the next session.
+    The dashboard shows this until the new login: a window alone is too easy to miss
+    (2026-11-02: one sat unanswered from 9:14 through the 10:04 lapse until 12:57)."""
+    now = now or datetime.now(_ET)
+    lapses = login_lapses_at()
+    if lapses is None or lapses >= login_needed_until(now).timestamp():
+        return None
+    when = datetime.fromtimestamp(lapses, _ET).strftime('%a %m/%d %H:%M ET')
+    what = (f'Schwab login lapsed {when}: GEX and option chains have stopped.' if lapses <= now.timestamp()
+            else f'Schwab login lapses {when}, before the next session ends.')
+    return f'{what} Log in in the Schwab login window or run reauth.bat.'
+
+
+def renew_login_if_old(now: datetime | None = None):
+    """Open the Schwab login window when the login won't outlast the next session: run
+    after the close and at startup. A fixed age can't do this, as the checks' times
+    don't line up with the login's (the 10/26 login was 5.97 days old on Sunday's check,
+    under the 6 day limit then, so the first prompt came 50 min before Monday's lapse)."""
+    warning = login_warning(now)
+    if warning and request_reauth(renew=True):
+        print(f'[auth] opened the login window: {warning}')
 
 
 def daily_jobs_loop():
@@ -340,8 +400,15 @@ def daily_jobs_loop():
             if write_today:
                 gex_stats.write_daily_summary(datetime.now(_ET).date(), 'SPX')
                 gex_stats.write_scorecard(datetime.now(_ET).date(), 'SPX')
-            # grade and save every finished day's GEX predictions (after the close, today's too)
+            # grade and save every finished day's GEX predictions (after the close, today's too).
+            # Saved rows are never rewritten, so today's last VIX1D bars go in first
             import predictions
+            if write_today:
+                try:
+                    import market_history
+                    market_history.refresh_live()
+                except Exception as e:
+                    print(f'[daily] VIX1D refresh failed: {e}')
             tomorrow = (datetime.now(_ET).date() + timedelta(days=1)).isoformat()
             predictions.save_finished_days(today=tomorrow if write_today else None)
             done = gex_stats.archive_old_files('SPX')

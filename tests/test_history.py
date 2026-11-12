@@ -54,6 +54,41 @@ def test_market_history_saves_only_finished_bars(monkeypatch):
     assert mh._save("$VIX", bars, "5m", 300_000) == 1 and saved == bars[:1]
 
 
+def test_live_refresh_saves_todays_finished_bars_at_both_sizes(tmp_path, monkeypatch):
+    import market_history as mh
+    monkeypatch.setattr(mh.ph, "DATA_DIR", str(tmp_path))
+    now_ms = int(time.time() * 1000)
+    bar = lambda t: {"datetime": t, "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.2, "volume": 0}
+    asked = []
+
+    def fake_get(symbol, params, token=None):
+        asked.append((symbol, params["frequency"]))
+        step = params["frequency"] * 60_000
+        assert now_ms - 2 * 86_400_000 < params["startDate"] < params["endDate"], "today only"
+        return [bar(now_ms - 3 * step), bar(now_ms - 2 * step), bar(now_ms - step // 2)]    # the last: in progress
+    monkeypatch.setattr(mh, "_get", fake_get)
+    assert mh.refresh_live(pause=0) == {s: {"1m": 2, "5m": 2} for s in mh.LIVE}
+    assert asked == [(s, n) for s in mh.LIVE for n in (1, 5)] and "$VIX1D" in mh.LIVE
+    assert mh.refresh_live(pause=0) == {s: {"1m": 0, "5m": 0} for s in mh.LIVE}, "nothing saved twice"
+    assert len(mh.ph.load_candles("$VIX1D", "5m")) == 2
+
+
+def test_live_history_is_fetched_once_per_5_minutes_of_the_session():
+    import background
+    from datetime import datetime
+    at = lambda h, m, s=30, d=11: datetime(2026, 11, d, h, m, s, tzinfo=background._ET)     # 11/11: a Wednesday
+    due = background.live_history_due
+    assert due(at(9, 30), None) is None and due(at(9, 34), None) is None, "no finished bar to ask for yet"
+    slot = due(at(9, 35), None)
+    assert slot is not None and due(at(9, 35, 10), None) is None, "the bar that just ended gets 20 s to arrive"
+    last = (at(9, 35).date(), slot)
+    assert due(at(9, 36), last) is None and due(at(9, 39, 59), last) is None, "once per bar"
+    assert due(at(9, 40), last) not in (None, slot)
+    assert due(at(16, 10), None) is not None and due(at(16, 11), None) is None, "to just past the close"
+    assert due(at(12, 0, d=14), None) is None, "Saturday"
+    assert due(at(9, 35, d=12), last) == slot, "the same time the next day is a new bar"
+
+
 def test_save_bars_keeps_rows_of_an_already_gzipped_day(tmp_path):
     import gzip as gz
     import sys as _sys

@@ -4,7 +4,7 @@ Run from the project root:   python -m pytest tests/test_key_dates.py -q
 import gzip
 import json
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -56,6 +56,15 @@ def test_next_red_days_and_sessions_away(cal):
     assert kd.sessions_away("2026-10-26", "2026-10-30", cal) == 4
     assert kd.sessions_away("2026-10-30", "2026-10-30", cal) == 0
     assert kd.sessions_away("2026-11-25", "2026-11-30", cal) == 2, "Thanksgiving and the weekend skipped"
+
+
+def test_session_on_or_after(cal, tmp_path):
+    assert kd.session_on_or_after(date(2026, 11, 25), cal) == date(2026, 11, 25)
+    assert kd.session_on_or_after(date(2026, 11, 26), cal) == date(2026, 11, 27), "Thanksgiving"
+    assert kd.session_on_or_after(date(2026, 11, 28), cal) == date(2026, 11, 30), "the weekend"
+    missing = str(tmp_path / "gone.csv")
+    assert kd.session_on_or_after(date(2026, 11, 26), missing) == date(2026, 11, 26), "no calendar: weekends only"
+    assert kd.session_on_or_after(date(2026, 11, 28), missing) == date(2026, 11, 30)
 
 
 def _snap(ts, spot, rows, exps):

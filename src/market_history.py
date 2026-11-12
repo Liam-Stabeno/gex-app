@@ -106,3 +106,21 @@ def refresh_recent(symbols=None, pause: float = 1.0) -> dict:
         res[s] = pull_symbol(s, token, minute_days=4, five_min_days=4, daily_years=1)
         time.sleep(pause)
     return res
+
+
+# Schwab serves these for the current day only, so a day refresh_recent missed was gone
+# (8 of 20 sessions to 2026-11-11, later filled from Yahoo: tools/backfill_yahoo.py). The
+# scoreboard also reads VIX1D as the session goes (predictions.vix_guess).
+LIVE = ['$VIX1D', '$VIXEQ']
+
+
+def refresh_live(symbols=None, pause: float = 0.5) -> dict:
+    """During the session: today's finished 1- and 5-minute bars so far. Returns
+    {symbol: {interval: rows added}}."""
+    now, res = datetime.now(), {}
+    span = {'startDate': int((now - timedelta(days=1)).timestamp() * 1000), 'endDate': int(now.timestamp() * 1000)}
+    for s in symbols or LIVE:
+        res[s] = {name: _save(s, _get(s, {'frequencyType': 'minute', 'frequency': n, **span}), name, n * 60_000)
+                  for name, n in (('1m', 1), ('5m', 5))}
+        time.sleep(pause)
+    return res

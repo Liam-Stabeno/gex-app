@@ -1,23 +1,26 @@
 """
 Rebuild the gamma heatmap's snapshots for minutes the app wasn't running, e.g.
-2026-10-19 09:30-12:56 (the PC was asleep at the 6:14 scheduled start).
+2026-10-19 09:30-12:56 (the PC was asleep at the 6:14 scheduled start), or
+2026-11-02 10:04-12:56 (the Schwab login lapsed mid-session).
 
 Open interest is fixed for the day, so each missing minute's GEX by strike is worked
 out from:
-  - the day's first full-chain snapshot (data/gex_full_SPX_<date>.jsonl): open interest
-    and implied vol for every contract;
+  - the latest full-chain snapshot at or before that minute (data/gex_full_SPX_<date>.jsonl,
+    every 15 min; before the first, the first): open interest and implied vol for every
+    contract;
   - SPX 1-minute closes (price history) for spot;
   - the day's 1-minute option trade bars once the 17:15 history job has saved them
     (data/option_trade_bars_SPX_<date>.csv): each contract's vol is solved from its
-    latest trade, so vol moves through the morning. Without them the snapshot's vol
+    latest trade, so vol moves through the day. Without them the snapshot's vol
     is held (spot and time still move).
 Gamma is Black-Scholes rounded to 3 decimals, as Schwab's chain gamma is (the live grid
 uses those), so rebuilt columns join the recorded ones without a jump. Only the
 contracts (expiry, strike) in the day's first recorded snapshot are used.
 
 Output: data/gex_grid_rebuilt_SPX_<date>.jsonl, the grid's line format plus a "rebuilt"
-field. Only minutes before the first recorded snapshot are written; recorded files are
-never touched. Re-running replaces the rebuilt file (derived data, not market data).
+field. Written: every minute before the first recorded snapshot, and every hole after it
+of GAP_MINUTES or more (a minute or two the grid skipped is left alone). Recorded files
+are never touched. Re-running replaces the rebuilt file (derived data, not market data).
 
     python tools/rebuild_gex_grid.py 2026-10-19            # rebuild
     python tools/rebuild_gex_grid.py 2026-10-19 --check    # compare with a recorded snapshot
@@ -26,6 +29,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 from bisect import bisect_right
 from datetime import date, datetime, time as dtime
@@ -50,16 +54,13 @@ def first_line(path: str) -> dict:
     raise ValueError(f'{path} is empty')
 
 
-def load_base(day: str, data_dir: str):
-    """(first recorded grid snapshot, contracts from the first full-chain snapshot).
-    contracts: [(expiry, strike, 'c'|'p', oi, iv decimal)] for the grid's (expiry, strike)."""
-    grid_path = day_file(f'gex_grid_{SYM}_{day}.jsonl', data_dir)
-    full_path = day_file(f'gex_full_{SYM}_{day}.jsonl', data_dir)
-    if not grid_path or not full_path:
-        raise SystemExit(f'{day}: needs gex_grid_{SYM} and gex_full_{SYM} files')
-    grid = first_line(grid_path)
-    keys = {(grid['exp'][r[1]], float(r[0])) for r in grid['rows']}
-    full = first_line(full_path)
+GAP_MINUTES = 3                             # a hole inside the recorded session this long is rebuilt
+                                            # (the grid skips the odd minute: that's not a hole)
+_TS = re.compile(r'^\{\s*"ts":\s*"([^"]+)"')
+
+
+def contracts_from(full: dict, keys: set) -> list:
+    """[(expiry, strike, 'c'|'p', oi, iv decimal)] of a full-chain snapshot, for the grid's (expiry, strike)."""
     f = {name: i for i, name in enumerate(full['fields'])}
     contracts = []
     for r in full['rows']:
@@ -70,7 +71,67 @@ def load_base(day: str, data_dir: str):
         iv = r[f['iv']]
         iv = float(iv) / 100.0 if iv not in (None, '') and 0 < float(iv) < 500 else None
         contracts.append((exp, k, 'c' if r[f['side']] == 0 else 'p', oi, iv))
-    return grid, full, contracts
+    return contracts
+
+
+def grid_keys(grid: dict) -> set:
+    return {(grid['exp'][r[1]], float(r[0])) for r in grid['rows']}
+
+
+def load_base(day: str, data_dir: str):
+    """(first recorded grid snapshot, first full-chain snapshot, its contracts)."""
+    grid_path = day_file(f'gex_grid_{SYM}_{day}.jsonl', data_dir)
+    full_path = day_file(f'gex_full_{SYM}_{day}.jsonl', data_dir)
+    if not grid_path or not full_path:
+        raise SystemExit(f'{day}: needs gex_grid_{SYM} and gex_full_{SYM} files')
+    grid = first_line(grid_path)
+    full = first_line(full_path)
+    return grid, full, contracts_from(full, grid_keys(grid))
+
+
+def load_fulls(day: str, data_dir: str, keys: set) -> list:
+    """[(epoch s, snapshot time, contracts)] for every full-chain snapshot of the day, oldest
+    first: open interest is fixed for the day, but vol drifts, so a rebuilt minute starts
+    from the latest chain recorded before it."""
+    out = []
+    with open_text(day_file(f'gex_full_{SYM}_{day}.jsonl', data_dir)) as fh:
+        for line in fh:
+            try:
+                full = json.loads(line)
+            except ValueError:                  # a line still being written
+                continue
+            out.append((int(datetime.fromisoformat(full['ts']).timestamp()), full['ts'], contracts_from(full, keys)))
+    return sorted(out, key=lambda x: x[0])
+
+
+def recorded_times(path: str) -> list:
+    """Epoch seconds of each recorded grid snapshot."""
+    out = []
+    with open_text(path) as fh:
+        for line in fh:
+            m = _TS.match(line)
+            if m:
+                out.append(int(datetime.fromisoformat(m.group(1)).timestamp()))
+    return out
+
+
+def minutes_to_rebuild(recorded: list, day: date) -> list:
+    """Start (epoch s) of each 9:30-15:59 minute to rebuild: every one before the first
+    recorded snapshot, and the holes after it that run GAP_MINUTES or longer."""
+    open_s = int(datetime.combine(day, dtime(9, 30), ET).timestamp())
+    have = {t - t % 60 for t in recorded}
+    first = min(have)
+    runs, run = [], []
+    for m in range(open_s, open_s + 390 * 60, 60):
+        if m in have:
+            if run:
+                runs.append(run)
+            run = []
+        else:
+            run.append(m)
+    if run:
+        runs.append(run)
+    return [m for r in runs if r[0] < first or len(r) >= GAP_MINUTES for m in r]
 
 
 def load_bars(day: str, data_dir: str) -> dict:
@@ -175,18 +236,22 @@ def check(day: str, data_dir: str):
 
 
 def rebuild(day: str, data_dir: str) -> str:
-    grid, full, contracts = load_base(day, data_dir)
-    first_ts = int(datetime.fromisoformat(grid['ts']).timestamp())
+    grid, full, _ = load_base(day, data_dir)
     d = date.fromisoformat(day)
+    recorded = recorded_times(day_file(f'gex_grid_{SYM}_{day}.jsonl', data_dir))
+    if not recorded:
+        raise SystemExit(f'{day}: no recorded grid snapshots to read')
+    wanted = set(minutes_to_rebuild(recorded, d))
     open_ms = int(datetime.combine(d, dtime(9, 30), ET).timestamp() * 1000)
-    candles = [c for c in load_range('$SPX', open_ms, first_ts * 1000)
-               if c['datetime'] // 1000 + 59 < first_ts]
+    candles = [c for c in load_range('$SPX', open_ms, open_ms + 390 * 60_000) if c['datetime'] // 1000 in wanted]
     if not candles:
         raise SystemExit(f'{day}: nothing to rebuild (recorded from {grid["ts"]})')
     closes = {c['datetime'] // 1000: float(c['close']) for c in candles}
     spot_at = lambda t: closes.get(t - t % 60)
     bars = load_bars(day, data_dir)
     lookup = bar_iv_lookup(bars, spot_at) if bars else None
+    fulls = load_fulls(day, data_dir, grid_keys(grid))
+    full_t = [t for t, _, _ in fulls]
 
     out_path = os.path.join(data_dir, f'gex_grid_rebuilt_{SYM}_{day}.jsonl')
     tmp = out_path + '.tmp'
@@ -196,17 +261,20 @@ def rebuild(day: str, data_dir: str) -> str:
             ts = c['datetime'] // 1000 + 59              # the minute's close, like a chain fetch
             when = datetime.fromtimestamp(ts, ET)
             spot = float(c['close'])
+            _, base_ts, contracts = fulls[max(bisect_right(full_t, ts) - 1, 0)]   # (before the first: the first)
             iv_at = (lambda con, ts=ts: lookup(con, ts)) if lookup else None
             rows, n_bars = grid_rows(contracts, spot, when, grid['exp'], iv_at)
             f.write(json.dumps({'ts': when.isoformat(timespec='seconds'), 'spot': spot, 'exp': grid['exp'],
                                 'rows': rows, 'rebuilt': {'iv_from_trades': n_bars, 'contracts': len(contracts),
-                                                          'base': full['ts']}},
+                                                          'base': base_ts}},
                                separators=(',', ':')) + '\n')
             n_lines += 1
     os.replace(tmp, out_path)
     src = f'vol from {len(bars):,} contracts\' trades' if bars else 'vol held from the snapshot (no trade bars yet)'
-    print(f'{day}: rebuilt {n_lines} minutes {datetime.fromtimestamp(candles[0]["datetime"] // 1000, ET):%H:%M}'
-          f'-{datetime.fromtimestamp(candles[-1]["datetime"] // 1000, ET):%H:%M} from {len(contracts):,} contracts, '
+    spans = sum(1 for i, c in enumerate(candles)
+                if i == 0 or c['datetime'] // 1000 - candles[i - 1]['datetime'] // 1000 > 60)
+    print(f'{day}: rebuilt {n_lines} minutes in {spans} span(s) {datetime.fromtimestamp(candles[0]["datetime"] // 1000, ET):%H:%M}'
+          f'-{datetime.fromtimestamp(candles[-1]["datetime"] // 1000, ET):%H:%M} from {len(fulls)} full chains, '
           f'{src} -> {os.path.basename(out_path)}')
     return out_path
 

@@ -290,9 +290,11 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
     strikes within `band` pts of the day's spot
     range. Positive = dealers long gamma (hedging dampens moves); negative = amplifies.
 
-    rebuilt=True puts first the minutes tools/rebuild_gex_grid.py rebuilt for when the app
-    wasn't running (gex_grid_rebuilt_<sym>_<date>.jsonl, before the first recorded
-    snapshot); 'rebuilt_until' is the last rebuilt column's time. The chart asks for
+    rebuilt=True adds the minutes tools/rebuild_gex_grid.py rebuilt for when the app
+    wasn't running (gex_grid_rebuilt_<sym>_<date>.jsonl): before the first recorded
+    snapshot and in holes after it (a recorded snapshot wins its own minute).
+    'rebuilt_until' is the last column rebuilt before the first recorded snapshot;
+    'rebuilt' (only when there are any) flags every rebuilt column. The chart asks for
     them; the stats keep to recorded data.
 
     red=n adds the next n red days' expirations (key_dates: opex, month end, FOMC, CPI,
@@ -327,8 +329,12 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
              if datetime.fromtimestamp(x[0], ET).time() < dtime(16, 0)]
     if not snaps:
         return empty
-    early = [x for x in _hm_rebuilt(rb_path, day.isoformat()) if x[0] < snaps[0][0]] if rb_path else []
-    snaps = early + snaps
+    # rebuilt minutes fill what wasn't recorded: a recorded snapshot wins its own minute
+    rec_min = {t // 60 for t, _, _ in snaps}
+    fill = [x for x in _hm_rebuilt(rb_path, day.isoformat()) if x[0] // 60 not in rec_min] if rb_path else []
+    early = [x for x in fill if x[0] < snaps[0][0]]
+    fill_t = {t for t, _, _ in fill}
+    snaps = sorted(fill + snaps, key=lambda x: x[0])
     spots = [sp for _, sp, _ in snaps if sp]
     lo, hi = min(spots) - band, max(spots) + band
     full = _full_snapshots(sym, day.isoformat(), data_dir)
@@ -336,9 +342,13 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
                      | {k for _, far in full for k in far if lo <= k <= hi})
     out = {'times': [], 'spots': [], 'strikes': strikes, 'all': [], 'odte': [], 'week': [], 'full': [],
            'rebuilt_until': early[-1][0] if early else None}
+    if fill:
+        out['rebuilt'] = []                               # per column, for holes inside the session too
     full_t = [t for t, _ in full]
     for t, sp, by_k in snaps:
         out['times'].append(t)
+        if fill:
+            out['rebuilt'].append(t in fill_t)
         out['spots'].append(sp)
         out['all'].append([round(by_k[k][0]) if k in by_k else 0 for k in strikes])
         out['odte'].append([round(by_k[k][1]) if k in by_k else 0 for k in strikes])
@@ -348,8 +358,8 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
             out['full'].append([round((by_k[k][0] if k in by_k else 0) + far.get(k, 0)) for k in strikes])
     for e in exps:                                        # one expiration per red day
         one = {t: g for t, _, g in _hm_snapshots(path, day.isoformat(), e)}
-        if early:
-            one.update({t: g for t, _, g in _hm_rebuilt(rb_path, day.isoformat(), e)})
+        if fill:
+            one.update({t: g for t, _, g in _hm_rebuilt(rb_path, day.isoformat(), e) if t in fill_t})
         out[f'x:{e}'] = [[round(one.get(t, {}).get(k, 0)) for k in strikes] for t in out['times']]
     out['red'] = red_list
     if done_key:
