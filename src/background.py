@@ -256,6 +256,20 @@ def _history_mark(day: str, step: str):
         json.dump(sorted(done), f)
 
 
+def _history_pending(done: set, step: str) -> bool:
+    """Whether a history step should run: it hasn't started, or it started and was cut off
+    (no 'step:done': a restart, a crash, a lock it never got) and hasn't been retried. One
+    retry, so a restart loop can't redo a 2.5 h pass each time. A step used to count as done
+    when it started: the 16:02 restart on 2026-11-11 lost the after-close 0DTE bars, and the
+    app dying at 17:33 left most of that night's later-expiration bars unpulled."""
+    return step not in done or (f'{step}:done' not in done and f'{step}:retry' not in done)
+
+
+def _history_start(day: str, step: str):
+    """Mark a step started, or retried when it already had been."""
+    _history_mark(day, f'{step}:retry' if step in _history_done(day) else step)
+
+
 def option_history_loop():
     """Save Schwab's 1-minute trade bars for SPX option contracts while Schwab still has
     them (option_history.py): today's 0DTE at 15:52 (contracts vanish at expiry), again
@@ -273,8 +287,8 @@ def option_history_loop():
         d, hm, today = now.date(), now.strftime('%H:%M'), now.date().isoformat()
         done = _history_done(today)
         try:
-            if '15:52' <= hm < '15:59' and '0dte' not in done:
-                _history_mark(today, '0dte')
+            if '15:52' <= hm < '15:59' and _history_pending(done, '0dte'):
+                _history_start(today, '0dte')
                 chain = fetch_option_chain('$SPX', get_access_token(), strike_count=150)
                 spot = chain.get('underlyingPrice') or current_spot()
                 zero = oh.contracts_from_chain(chain, spot, spot * 0.05, expiries={today})
@@ -283,24 +297,36 @@ def option_history_loop():
                         stop = now.replace(hour=15, minute=59, second=50).timestamp()
                         s = oh.pull(zero, oh.day_range_ms(d)[0], int(time.time() * 1000), rate=1.6, stop_at=stop)
                         print(f'[history] 0DTE bars before expiry: {s}')
-            elif '16:01' <= hm < '16:15' and '0dte_final' not in done:
-                _history_mark(today, '0dte_final')
-                if zero and oh.fetch_bars(zero[0][0], int((time.time() - 600) * 1000), int(time.time() * 1000)):
+                        _history_mark(today, '0dte:done')
+            elif '16:01' <= hm < '16:15' and _history_pending(done, '0dte_final'):
+                _history_start(today, '0dte_final')
+                if not zero:        # the app restarted since 15:52: the list went with the old process
+                    chain = fetch_option_chain('$SPX', get_access_token(), strike_count=150)
+                    zero = oh.contracts_from_chain(chain, chain.get('underlyingPrice') or current_spot(),
+                                                   (chain.get('underlyingPrice') or current_spot()) * 0.05, expiries={today})
+                if not (zero and oh.fetch_bars(zero[0][0], int((time.time() - 600) * 1000), int(time.time() * 1000))):
+                    _history_mark(today, '0dte_final:done')         # nothing left to pull: not a cut-off step
+                else:
                     with oh.history_lock(wait=600) as lock:
                         if lock.ok:
                             s = oh.pull(zero, int((time.time() - 1200) * 1000), int(time.time() * 1000), rate=1.6)
                             print(f'[history] 0DTE bars after the close: {s}')
-            elif hm >= '17:15' and 'rest' not in done:
-                _history_mark(today, 'rest')
+                            _history_mark(today, '0dte_final:done')
+            elif hm >= '17:15' and _history_pending(done, 'rest'):
+                _history_start(today, 'rest')
                 # every listed expiration within +-10% that traded today (+-300 pts / 30 days
                 # missed far strikes and the December / LEAPS contracts)
                 listed, _ = oh.all_listed_contracts(10.0, traded_only=True)
                 rest = [c[:4] for c in listed if c[1] > today]
+                pulled = False
                 with oh.history_lock(wait=1800) as lock:
                     if lock.ok:
                         s = oh.pull(rest, oh.day_range_ms(d)[0], int(time.time() * 1000), rate=1.0)
                         print(f'[history] later-expiration bars for today: {s}')
+                        pulled = True
                 print(f'[history] price history: {market_history.refresh_recent()}')
+                if pulled:
+                    _history_mark(today, 'rest:done')
         except Exception as e:      # never kill the thread
             print(f'[history] failed: {e}')
 

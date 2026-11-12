@@ -89,6 +89,100 @@ def test_live_history_is_fetched_once_per_5_minutes_of_the_session():
     assert due(at(9, 35, d=12), last) == slot, "the same time the next day is a new bar"
 
 
+def test_a_history_step_cut_off_is_retried_once(tmp_path, monkeypatch):
+    import background
+    monkeypatch.setattr(background, "_DATA_DIR", str(tmp_path))
+    day = "2026-11-11"
+    pending = lambda step: background._history_pending(background._history_done(day), step)
+    assert pending("rest")
+    background._history_start(day, "rest")
+    assert pending("rest"), "started, never finished: the app was cut off"
+    background._history_start(day, "rest")                      # the retry
+    assert not pending("rest"), "one retry only: a restart loop can't redo a 2.5 h pass each time"
+    background._history_start(day, "0dte")
+    background._history_mark(day, "0dte:done")
+    assert not pending("0dte"), "finished"
+    assert pending("0dte_final"), "steps are separate"
+    assert background._history_done("2026-11-12") == set(), "and so are days"
+
+
+def run_history_loop(monkeypatch, tmp_path, clock, lock_ok=True, bars=True):
+    """One pass of option_history_loop at `clock` (ET), with Schwab and the lock faked.
+    Returns what it pulled, as [(contract symbols, start ms)]."""
+    import types
+    import background
+    from datetime import datetime as real
+
+    class Clock(real):
+        @classmethod
+        def now(cls, tz=None):
+            return clock
+
+    class Stop(BaseException):
+        pass
+    sleeps = []
+
+    def sleep(_):
+        sleeps.append(1)
+        if len(sleeps) > 1:
+            raise Stop
+    pulled = []
+    monkeypatch.setattr(background, "_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(background, "datetime", Clock)
+    monkeypatch.setattr(background, "time", types.SimpleNamespace(sleep=sleep, time=time.time))
+    monkeypatch.setattr(background, "get_access_token", lambda force=False: "t")
+    monkeypatch.setattr(background, "fetch_option_chain", lambda *a, **k: {"underlyingPrice": 7600.0})
+    class Lock:                                   # the lock: held by someone else for this pass, or free
+        def __init__(self, wait=0, path=None):
+            self.ok = lock_ok
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+    monkeypatch.setattr(oh, "history_lock", Lock)
+    monkeypatch.setattr(oh, "contracts_from_chain", lambda chain, spot, band, expiries=None, traded_only=False:
+                        [("SPXW  C7600", clock.date().isoformat(), 7600.0, "call")])
+    monkeypatch.setattr(oh, "all_listed_contracts", lambda *a, **k: ([("SPXW  C7700", "2026-11-12", 7700.0, "call", "W")], 7600.0))
+    monkeypatch.setattr(oh, "fetch_bars", lambda *a, **k: [1] if bars else [])
+    monkeypatch.setattr(oh, "pull", lambda contracts, a, b, **k: pulled.append(([c[0] for c in contracts], a)) or {"bars": 1})
+    import market_history
+    monkeypatch.setattr(market_history, "refresh_recent", lambda *a, **k: {})
+    try:
+        background.option_history_loop()
+    except Stop:
+        pass
+    return pulled
+
+
+def test_a_restart_inside_the_after_close_window_still_pulls_the_0dte_bars(monkeypatch, tmp_path):
+    """2026-11-11: the app restarted at 16:02:50, the new process marked the step done and had no
+    contract list, so the after-close 0DTE bars were never pulled."""
+    import background
+    from datetime import datetime
+    clock = datetime(2026, 11, 11, 16, 3, tzinfo=background._ET)
+    monkeypatch.setattr(background, "_DATA_DIR", str(tmp_path))
+    background._history_start("2026-11-11", "0dte_final")             # the old process got this far, then died
+    pulled = run_history_loop(monkeypatch, tmp_path, clock)
+    assert [p[0] for p in pulled] == [["SPXW  C7600"]], "its list rebuilt from the chain, and pulled"
+    assert "0dte_final:done" in background._history_done("2026-11-11")
+    assert run_history_loop(monkeypatch, tmp_path, clock) == [], "finished: not again"
+
+
+def test_a_pass_that_never_got_the_lock_is_not_marked_done(monkeypatch, tmp_path):
+    import background
+    from datetime import datetime
+    clock = datetime(2026, 11, 11, 17, 20, tzinfo=background._ET)
+    assert run_history_loop(monkeypatch, tmp_path, clock, lock_ok=False) == []
+    done = background._history_done("2026-11-11")
+    assert "rest" in done and "rest:done" not in done, "started, but nothing was pulled"
+    pulled = run_history_loop(monkeypatch, tmp_path, clock)             # the lock is free: its one retry
+    assert [p[0] for p in pulled] == [["SPXW  C7700"]]
+    assert {"rest", "rest:retry", "rest:done"} <= background._history_done("2026-11-11")
+    assert run_history_loop(monkeypatch, tmp_path, clock) == []
+
+
 def test_save_bars_keeps_rows_of_an_already_gzipped_day(tmp_path):
     import gzip as gz
     import sys as _sys
