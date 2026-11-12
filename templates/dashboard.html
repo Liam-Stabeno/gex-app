@@ -180,8 +180,9 @@
                               font: 11px 'Courier New', monospace; color: #fff; padding: 2px 6px; border-radius: 3px; }
         /* ?panel=price | gex | rolling | ddoi: one panel filling the window (desktop/gexdash.py) */
         body.panel-mode { padding: 6px; height: 100vh; display: flex; flex-direction: column; gap: 4px; overflow: hidden; }
-        body.panel-mode > *:not(.unit-bar):not(#modal-overlay) { display: none !important; }
-        /* (.grid: outranks the rule above, whose :not(#modal-overlay) counts as an id) */
+        body.panel-mode > *:not(.unit-bar):not(#modal-overlay):not(:where(#login-warning)) { display: none !important; }
+        /* (.grid: outranks the rule above, whose :not(#modal-overlay) counts as an id;
+            :where keeps #login-warning from counting as a second one and hiding the panels) */
         body.panel-mode.panel-price > #price-grid.grid, body.panel-mode.panel-gex > #gex-grid.grid,
         body.panel-mode.panel-gex0 > #gex-grid.grid, body.panel-mode.panel-gexlater > #gex-grid.grid,
         body.panel-mode.panel-ddoi > #ddoi-grid.grid, body.panel-mode.panel-rolling > #rp-grid.grid,
@@ -606,9 +607,16 @@
         .phase-powerhr    { background: #1a0d00; color: #ffaa00; border: 1px solid #ffaa00; }
         .phase-pinrisk    { background: #2b0d0d; color: #ff4444; border: 1px solid #ff4444; }
         .phase-closed     { background: #0a0a0a; color: #333;    border: 1px solid #222; }
+
+        #login-warning {
+            display: none; position: sticky; top: 0; z-index: 950;
+            padding: 6px 12px; text-align: center; font-size: 0.8rem; font-weight: 600;
+            background: #2b0d0d; color: #ff4444; border-bottom: 1px solid #ff4444;
+        }
     </style>
 </head>
 <body>
+    <div id="login-warning"></div>
     <div class="unit-bar" title="GEX = the $ of SPX dealers must buy or sell to stay hedged when SPX moves. Per 1 point: for a 1-point move. Per 1% move: for a 1% move (x SPX / 100, about 77x at 7700), the unit most GEX sites use (InsiderFinance's grid matched ours to within a few % in it). Every GEX number on the page follows this; the charm flow ($ per hour) doesn't.">
         <!-- the desktop app (desktop/gexdash.py) only: keep this window above every other -->
         <button class="tf-btn" id="pin-top" style="display:none;margin-right:auto" title="Keep this window above every other window (GEX Dash desktop app)">&#128204; KEEP ON TOP</button>
@@ -1772,7 +1780,7 @@
                 };
                 h.times.forEach((t, c) => {
                     out.times.push(t); out.spots.push(h.spots[c]); out.day.push(di);
-                    out.rebuilt.push(h.rebuilt_until != null && t <= h.rebuilt_until);
+                    out.rebuilt.push(h.rebuilt ? h.rebuilt[c] : h.rebuilt_until != null && t <= h.rebuilt_until);
                     modes.forEach(m => out[m].push(widen(h[m] ? h[m][c] : [])));
                 });
             });
@@ -3876,6 +3884,20 @@
             fetchRtdStatus();
             setInterval(fetchRtdStatus, 5000);
         }
+
+        // Schwab login about to lapse, or lapsed: up in every window until the new login
+        async function fetchLoginWarning() {
+            try {
+                const res = await fetch('/api/login_warning');
+                if (!res.ok) return;
+                const { text } = await res.json();
+                const bar = document.getElementById('login-warning');
+                bar.textContent = text || '';
+                bar.style.display = text ? 'block' : 'none';
+            } catch (e) { /* silent */ }
+        }
+        fetchLoginWarning();
+        setInterval(fetchLoginWarning, 60000);
 
         function updatePriceCandle(symbol, candle) {
             // candle: { symbol, time (sec), open, high, low, close, volume }

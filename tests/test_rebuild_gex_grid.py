@@ -78,6 +78,68 @@ def test_vol_from_trade_bars_when_saved(day_files):
     assert gex_at(lines[0]["rows"], lines[0]["exp"], DAY, 7700.0) == round((g(0.25) * 100 - g(0.16) * 200) * 100 * 7690.0)
 
 
+def mins(*hm):
+    return [ts(x) for x in hm]
+
+
+def test_minutes_to_rebuild_takes_the_lead_in_and_long_holes_only():
+    d = date(2026, 10, 19)
+    # recorded 09:33, then a 1-minute skip (09:35), a 3-minute hole (09:37-09:39), recorded to 09:41
+    rec = [ts(h) + 20 for h in ("09:33", "09:34", "09:36", "09:40", "09:41")]
+    got = rb.minutes_to_rebuild(rec, d)
+    assert [datetime.fromtimestamp(t, ET).strftime("%H:%M") for t in got[:6]] == ["09:30", "09:31", "09:32", "09:37", "09:38", "09:39"]
+    assert "09:35" not in [datetime.fromtimestamp(t, ET).strftime("%H:%M") for t in got], "one skipped minute is not a hole"
+    assert datetime.fromtimestamp(got[-1], ET).strftime("%H:%M") == "15:59", "everything after the last snapshot is a hole"
+    # recorded to 15:59: nothing after it
+    assert rb.minutes_to_rebuild([ts("09:30") + 5, ts("15:59") + 5, ts("15:58") + 5], d)[-1] != ts("15:59")
+
+
+@pytest.fixture
+def hole_files(tmp_path, monkeypatch):
+    """Recorded 09:30-09:31, a hole to 09:40, 09:40-09:41, a 2-minute skip, 09:44, then nothing.
+    Full chains at 09:30 (call vol 15%) and 09:36 (call vol 20%)."""
+    grid = {"ts": f"{DAY}T09:30:51-04:00", "spot": 7700.0, "exp": [DAY, "2026-10-20"],
+            "rows": [[7700.0, 0, 100, 200, -1.0], [7750.0, 1, 50, 0, 1.0]]}
+    lines = [{**grid, "ts": f"{DAY}T{hm}:51-04:00"} for hm in ("09:30", "09:31", "09:40", "09:41", "09:44")]
+    (tmp_path / f"gex_grid_SPX_{DAY}.jsonl").write_text("\n".join(json.dumps(l) for l in lines) + "\n", encoding="utf-8")
+    fields = ["strike", "exp_idx", "side", "oi", "volume", "gamma", "iv", "delta", "bid", "ask", "mark"]
+    full = lambda hm, call_iv: {"ts": f"{DAY}T{hm}:46-04:00", "spot": 7700.0, "exp": [DAY, "2026-10-20"], "fields": fields,
+                                "rows": [[7700.0, 0, 0, 100, 5, 0.017, call_iv, 0.5, 9, 10, 9.5],
+                                         [7700.0, 0, 1, 200, 5, 0.017, 16.0, -0.5, 8, 9, 8.5]]}
+    (tmp_path / f"gex_full_SPX_{DAY}.jsonl").write_text(
+        json.dumps(full("09:30", 15.0)) + "\n" + json.dumps(full("09:36", 20.0)) + "\n", encoding="utf-8")
+    candles = [{"datetime": ts(f"09:{m:02d}") * 1000, "close": 7700.0 + m} for m in range(30, 47)]
+    monkeypatch.setattr(rb, "load_range", lambda sym, a, b: [c for c in candles if a <= c["datetime"] < b])
+    return tmp_path
+
+
+def test_rebuilds_a_hole_inside_the_session_from_the_latest_full_chain(hole_files):
+    lines = [json.loads(l) for l in Path(rb.rebuild(DAY, str(hole_files))).read_text(encoding="utf-8").splitlines()]
+    got = [l["ts"][11:16] for l in lines]
+    assert got == [f"09:{m:02d}" for m in range(32, 40)] + ["09:45", "09:46"], "the hole and the tail, not the 2-minute skip"
+    assert [l["rebuilt"]["base"][11:16] for l in lines] == ["09:30"] * 4 + ["09:36"] * 6, "vol from the latest chain before each minute"
+    last = lines[3], lines[4]                                                  # 09:35 on the 15% chain, 09:36 on the 20% one
+    for line, vol in zip(last, (0.15, 0.20)):
+        spot, when = line["spot"], datetime.fromisoformat(line["ts"])
+        g = lambda iv: round(bs._bs_gamma(spot, 7700.0, bs.t_to_close(DAY, now=when), rb.RISK_FREE, iv), 3)
+        assert gex_at(line["rows"], line["exp"], DAY, 7700.0) == round((g(vol) * 100 - g(0.16) * 200) * 100 * spot)
+
+
+def test_heatmap_fills_holes_flags_them_and_recorded_wins_its_minute(hole_files, monkeypatch):
+    monkeypatch.setattr(gs, "_hm_cache", {})
+    path = Path(rb.rebuild(DAY, str(hole_files)))
+    stats = gs.load_heatmap("SPX", day=date(2026, 10, 19), data_dir=hole_files)
+    assert len(stats["times"]) == 5 and "rebuilt" not in stats, "stats: recorded only"
+    h = gs.load_heatmap("SPX", day=date(2026, 10, 19), data_dir=hole_files, rebuilt=True)
+    assert len(h["times"]) == 15 and h["times"] == sorted(h["times"])
+    assert h["rebuilt_until"] is None, "nothing rebuilt before the first recorded snapshot"
+    assert [t for t, r in zip(h["times"], h["rebuilt"]) if not r] == [ts(x) + 51 for x in ("09:30", "09:31", "09:40", "09:41", "09:44")]
+    # a rebuilt line in a minute that has a recorded snapshot is dropped
+    first = path.read_text(encoding="utf-8").splitlines()[0]
+    path.write_text(path.read_text(encoding="utf-8") + first.replace("T09:32:59", "T09:40:59") + "\n", encoding="utf-8")
+    assert len(gs.load_heatmap("SPX", day=date(2026, 10, 19), data_dir=hole_files, rebuilt=True)["times"]) == 15
+
+
 def test_check_runs(day_files, capsys):
     rb.check(DAY, str(day_files))
     out = capsys.readouterr().out

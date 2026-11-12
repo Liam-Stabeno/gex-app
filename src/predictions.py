@@ -11,8 +11,13 @@ SIZE · REGIME    net GEX (all expirations) negative -> the next 15 / 30 / 60 mi
                  same clock window over the previous BASE_SESSIONS sessions (price only, so
                  it was known at the time).
 SIZE · AT PRICE  the same call from GEX at the price (the brakes reading) instead.
-                 Both are compared with the no-GEX guess: the last 15 min moved more than
-                 usual -> the next will too (volatility clusters, with or without gamma).
+                 Both are compared with the better of two no-GEX guesses: the last 15 min
+                 moved more than usual -> the next will too (volatility clusters, with or
+                 without gamma); and VIX1D, the options' own price for the day's move, is
+                 above its usual for that time of day -> so is the move. Against the usual
+                 range alone, negative-GEX days ran 1.55x the positive ones from noon; against
+                 VIX1D 1.2x (0.9 to 1.6, 35 days to 2026-11-11): most of what GEX says about
+                 size the options already price, so it has to beat them to count.
 LEVEL            price reaches a gamma level (support, resistance, trapdoor, squeeze, the 3
                  walls, call / put wall): a positive-GEX strike holds, a negative one breaks.
                  break = a 1-min close BREAK_PTS through it; hold = a close HOLD_PTS back on
@@ -33,9 +38,10 @@ TOUCH TRADE      price comes within 5 pts of a level (gold strike, 0DTE put wall
                  found promising (2026-10-28), against the same trade every 15 min at no level.
 DAY TYPE         12:00, one call a day: net GEX negative -> the rest of the day's range is
                  bigger than usual; positive -> smaller. Usual = the median of that stretch
-                 over the sessions before. Against two guesses without GEX: the day so far ran
-                 bigger than usual, and yesterday did. tools/day_type_test.py found it on the
-                 days to DAY_TYPE_FOUND, so only the days after count as its score.
+                 over the sessions before. Against three guesses without GEX: the day so far ran
+                 bigger than usual, yesterday did, and VIX1D at 12:00 is above its usual.
+                 tools/day_type_test.py found it on the days to DAY_TYPE_FOUND, so only the days
+                 after count as its score.
 FLOW             customers net bought 0DTE delta over the last 1 / 5 / 15 min (the page's
                  Δ FLOW) -> SPX goes up over the next 1 / 5 / 15 min; net sold -> down.
                  Against SPX's own last 1 / 5 / 15 min carrying on.
@@ -66,7 +72,8 @@ from price_history import load_candles
 
 DATA_DIR = gex_stats._DATA_DIR
 SAVE_FILE = os.path.join(DATA_DIR, 'predictions_SPX.jsonl')
-RULES_VERSION = 5                # 2: touch trades; 3: charm drift; 4: day type; 5: SIZE every minute, flow
+RULES_VERSION = 6                # 2: touch trades; 3: charm drift; 4: day type; 5: SIZE every minute, flow;
+                                 # 6: VIX1D as a no-GEX guess for SIZE and DAY TYPE
 
 HORIZONS = (15, 30, 60)          # minutes
 FIRST_CHECK_MIN = 15             # 9:45: the first 15 min trade the open's orders, not gamma
@@ -75,6 +82,8 @@ EVERY_MINUTE = ('size_regime', 'size_price', 'flow')
 LIST_EVERY_MIN = 15              # today's list shows those this often: they'd bury the rest
 MIN_DAYS = 10                    # sessions before a card counted in days means anything
 GUESS_MIN = 15                   # the no-GEX guess looks at the 15 min before
+VIX_SYM = '$VIX1D'               # the other no-GEX guess: what the options price for the day's move
+VIX_BAR_MIN = 5                  # from its 5-minute bars (1-minute history is too short to grade on)
 TRADE_BASE_EVERY_MIN = 15        # the touch trades' no-level baseline (as tools/odte_level_test.py)
 SESSION_MIN = 390                # 9:30-16:00
 BASE_SESSIONS = 20
@@ -147,6 +156,65 @@ def sessions(sym: str = 'SPX', max_age: float = 60.0) -> dict:
 
 def _open_ts(day: str) -> int:
     return int(datetime.combine(date.fromisoformat(day), dtime(9, 30), ET).timestamp())
+
+
+_vix = {'sig': None, 'at': 0.0, 'days': {}}
+
+
+def vix_sessions(max_age: float = 60.0) -> dict:
+    """{date iso: {bar: close}} from VIX1D's 5-minute history, bar 0 being 9:30-9:35.
+    Only finished bars are ever saved (market_history._save). Re-read when the file
+    changes, at most every `max_age` s."""
+    from price_history import csv_path
+    try:
+        st = os.stat(csv_path(VIX_SYM, f'{VIX_BAR_MIN}m'))
+    except OSError:
+        return {}
+    sig = (st.st_size, st.st_mtime)
+    with _candles_lock:
+        if _vix['sig'] == sig or time.time() - _vix['at'] < max_age and _vix['sig']:
+            return _vix['days']
+    out = {}
+    for c in load_candles(VIX_SYM, f'{VIX_BAR_MIN}m'):
+        dt = datetime.fromtimestamp(int(c['datetime']) // 1000, ET)
+        m = dt.hour * 60 + dt.minute - 570
+        if dt.weekday() < 5 and 0 <= m < SESSION_MIN:
+            out.setdefault(dt.date().isoformat(), {})[m // VIX_BAR_MIN] = float(c['close'])
+    with _candles_lock:
+        _vix.update(sig=sig, at=time.time(), days=out)
+    return out
+
+
+def _vix_at(bars: dict | None, m: int) -> float | None:
+    """VIX1D at minute m after 9:30: the close of the last bar finished by then, None if
+    that one is older than STALE_SEC."""
+    last = m // VIX_BAR_MIN - 1
+    for j in range(last, last - STALE_SEC // (60 * VIX_BAR_MIN), -1):
+        if bars and j in bars:
+            return bars[j]
+    return None
+
+
+def vix_guess(day: str, by_day: dict, vix: dict | None = None):
+    """A function of the minute after 9:30 giving [VIX1D then, its usual], or None when either
+    is missing: the no-GEX guess "the options price a bigger move than usual". Usual = the
+    median at that same time of day over the BASE_SESSIONS sessions before (MIN_USUAL of them
+    at least), as the usual range is taken, so nothing from the day itself goes into it."""
+    vix = vix_sessions() if vix is None else vix
+    today = vix.get(day)
+    prior = [vix[d] for d in full_sessions(by_day, day)[-BASE_SESSIONS:] if d in vix]
+    usual = {}
+
+    def at(m: int):
+        v = _vix_at(today, m)
+        if v is None:
+            return None
+        j = m // VIX_BAR_MIN
+        if j not in usual:
+            vals = [x for bars in prior if (x := _vix_at(bars, m)) is not None]
+            usual[j] = statistics.median(vals) if len(vals) >= MIN_USUAL else None
+        return None if usual[j] is None else [round(v, 2), round(usual[j], 2)]
+    return at
 
 
 def _window(bars: list, t0: int, minutes: int) -> list:
@@ -258,7 +326,8 @@ def level_timeline(heat: dict) -> list:
 
 # ── predictions for one day ────────────────────────────────────────────────────
 
-def predict_size(day: str, bars: list, base: dict, snaps: list, timeline: list, now: float) -> list:
+def predict_size(day: str, bars: list, base: dict, snaps: list, timeline: list, now: float, vix=None) -> list:
+    """vix: vix_guess(day, ...), for the VIX1D guess each call is also compared with."""
     rows, t_open = [], _open_ts(day)
     ttimes = [x[0] for x in timeline]
     for m in _check_times(min(HORIZONS)):
@@ -282,15 +351,16 @@ def predict_size(day: str, bars: list, base: dict, snaps: list, timeline: list, 
         w = _window(bars, t0 - 60 * GUESS_MIN, GUESS_MIN)                # the no-GEX guess's input
         b = base.get((m - GUESS_MIN, GUESS_MIN))
         prev = [round(_range(w), 2), round(b, 2)] if b and len(w) >= 0.9 * GUESS_MIN else None
+        v = vix(m) if vix else None                                      # the VIX1D guess's
         g = _at(snaps, t0, 'total_gex')
         if g is not None:
             rows.append({'kind': 'size_regime', 't': t0, 'spot': spot, 'gex': round(g),
-                         'predict': 'bigger' if g < 0 else 'smaller', 'h': h_out, 'prev': prev})
+                         'predict': 'bigger' if g < 0 else 'smaller', 'h': h_out, 'prev': prev, 'vix': v})
         j = bisect_right(ttimes, t0) - 1
         if j >= 0 and t0 - ttimes[j] <= STALE_SEC:
             g = timeline[j][3]
             rows.append({'kind': 'size_price', 't': t0, 'spot': spot, 'gex': round(g),
-                         'predict': 'bigger' if g < 0 else 'smaller', 'h': h_out, 'prev': prev})
+                         'predict': 'bigger' if g < 0 else 'smaller', 'h': h_out, 'prev': prev, 'vix': v})
     return rows
 
 
@@ -499,9 +569,9 @@ def ran_big(prior: list, by_day: dict) -> bool | None:
     return None if r is None or u is None else r > u
 
 
-def predict_day_type(day: str, bars: list, by_day: dict, snaps: list, now: float) -> list:
+def predict_day_type(day: str, bars: list, by_day: dict, snaps: list, now: float, vix=None) -> list:
     """The day's one call, at 12:00: all of it known by then, plus the rest of the day's
-    range once the close has passed (it stays None on a half day)."""
+    range once the close has passed (it stays None on a half day). vix: vix_guess(day, ...)."""
     t_open = _open_ts(day)
     t0, g = t_open + 60 * DAY_TYPE_MIN, _at(snaps, t_open + 60 * DAY_TYPE_MIN, 'total_gex')
     if t0 > now or g is None:
@@ -516,7 +586,8 @@ def predict_day_type(day: str, bars: list, by_day: dict, snaps: list, now: float
     return [{'kind': 'day_type', 't': t0, 'spot': _window(bars, t_open, DAY_TYPE_MIN)[-1][4], 'gex': round(g),
              'predict': 'bigger' if g < 0 else 'smaller', 'usual': round(usual, 2),
              'range': None if rest is None else round(rest, 2),
-             'so_far': so_far > usual_far, 'yesterday': ran_big(prior, by_day)}]
+             'so_far': so_far > usual_far, 'yesterday': ran_big(prior, by_day),
+             'vix': vix(DAY_TYPE_MIN) if vix else None}]
 
 
 _oq_today = {'path': None, 'offset': 0, 'tail': '', 'cols': None, 'q': {}}
@@ -685,11 +756,12 @@ def day_rows(day: str, by_day: dict | None = None, now: float | None = None,
     snaps0 = snapshots(day, zero_dte=True, data_dir=data_dir)
     heat = gex_stats.load_heatmap('SPX', day=date.fromisoformat(day), data_dir=data_dir)
     timeline = level_timeline(heat)
-    rows = (predict_size(day, bars, baselines(day, by_day), snaps, timeline, now)
+    vix = vix_guess(day, by_day)
+    rows = (predict_size(day, bars, baselines(day, by_day), snaps, timeline, now, vix)
             + predict_levels(day, bars, snaps, timeline)
             + predict_pin(day, bars, snaps, snaps0, now)
             + predict_charm(day, bars, now, data_dir)
-            + predict_day_type(day, bars, by_day, snaps, now)
+            + predict_day_type(day, bars, by_day, snaps, now, vix)
             + predict_flow(day, bars, flow_minutes(day, data_dir), now)
             + predict_trades(day, bars, trade_levels(day, bars, by_day, heat, timeline, snaps, snaps0),
                              option_quotes(day, data_dir), now))
@@ -825,6 +897,11 @@ def summarize(rows: list) -> list:
             ('size_price', 'Size · GEX at price',
              'GEX at the price negative (accelerator) → bigger than usual; positive (brakes) → smaller')):
         rs, cols = by(kind), []
+        # VIX1D joins the guesses once the app has it, and all three are scored on the same
+        # calls: one it can't make (no VIX1D that day) is left out, as with the 15 min before
+        use_vix = any(r.get('vix') for r in rs)
+        if use_vix:
+            rs = [r for r in rs if r.get('vix')]
         for h in HORIZONS:
             # graded rows the no-GEX guess can also call (it needs the 15 min before)
             g = [(r, r['h'][str(h)]) for r in rs if (r.get('h') or {}).get(str(h)) and r.get('prev')]
@@ -832,12 +909,16 @@ def summarize(rows: list) -> list:
             guess = [(r['prev'][0] > r['prev'][1]) == (v[0] > v[1]) for r, v in g]
             # where the two disagree, who was right
             split = [grade(r, h) for r, v in g if (r['prev'][0] > r['prev'][1]) != (r['predict'] == 'bigger')]
+            split_vix = [grade(r, h) for r, v in g if use_vix and (r['vix'][0] > r['vix'][1]) != (r['predict'] == 'bigger')]
             fair = _fair_days([(r['day'], r['predict'] == 'bigger', v[0] > v[1]) for r, v in g])
+            base_15 = _fair_days([(r['day'], r['prev'][0] > r['prev'][1], v[0] > v[1]) for r, v in g])['rate']
+            base_vix = _fair_days([(r['day'], r['vix'][0] > r['vix'][1], v[0] > v[1]) for r, v in g])['rate'] if use_vix else None
             cols.append({'label': f'{h} min', **_rate(hits, len(g)), **fair,
-                         'base': _fair_days([(r['day'], r['prev'][0] > r['prev'][1], v[0] > v[1]) for r, v in g])['rate'],
+                         'base': max((x for x in (base_15, base_vix) if x is not None), default=None),
+                         'base_15': base_15, 'base_vix': base_vix,
                          'plain': _rate(hits, len(g))['rate'], 'plain_base': round(100 * sum(guess) / len(guess)) if guess else None,
                          'bigger': round(100 * sum(v[0] > v[1] for _, v in g) / len(g)) if g else None,
-                         'split': _rate(sum(split), len(split))})
+                         'split': _rate(sum(split), len(split)), 'split_vix': _rate(sum(split_vix), len(split_vix))})
         ratio = lambda neg: [v[0] / v[1] for r in rs for v in [(r.get('h') or {}).get('30')]
                              if v and v[1] and (r['gex'] < 0) == neg]
         neg, pos = ratio(True), ratio(False)
@@ -848,15 +929,24 @@ def summarize(rows: list) -> list:
         if sp['n']:
             detail += f' · when GEX and recent moves disagreed, GEX was right {sp["rate"]}% (n {sp["n"]}, 30 min)'
         c30 = cols[1]
+        if c30['base_vix'] is not None:
+            sv = c30['split_vix']
+            detail += (f' · the two guesses, 30 min: last 15 min {c30["base_15"]}, VIX1D {c30["base_vix"]}'
+                       + (f' · when GEX and VIX1D disagreed, GEX was right {sv["rate"]}% (n {sv["n"]})' if sv['n'] else ''))
         if c30['plain'] is not None:
             detail += f' · plain hit rate {c30["plain"]}% vs {c30["plain_base"]}% (30 min), with moves bigger than usual {c30["bigger"]}% of the time'
+        vs = 'the last 15 min moved more than usual → the next 15 / 30 / 60 will too'
         cards.append({'key': kind, 'title': title, 'says': says,
-                      'vs': 'no GEX: the last 15 min moved more than usual → the next 15 / 30 / 60 will too',
+                      'vs': f'no GEX, the better of: {vs}; VIX1D is above its usual for the time of day → so is the move'
+                            if use_vix else f'no GEX: {vs}',
                       'cols': cols, 'detail': detail, 'days': days(rs)})
 
     # day type: one call a day, scored only on the days after it was found. As in
     # tools/day_type_test.py, a day counts once both guesses can call it too
     rs = [r for r in by('day_type') if r.get('range') is not None and r.get('yesterday') is not None]
+    use_vix = any(r.get('vix') for r in rs)               # as on the Size cards
+    if use_vix:
+        rs = [r for r in rs if r.get('vix')]
     was = lambda r: r['range'] > r['usual']
 
     def day_score(sub):
@@ -864,7 +954,8 @@ def summarize(rows: list) -> list:
         return {**_rate(sum(s == was(r) for s, r in zip(said, sub)), len(sub)),
                 **_fair(list(zip(said, map(was, sub)))),
                 'so_far': _fair([(r['so_far'], was(r)) for r in sub])['rate'],
-                'yesterday': _fair([(r['yesterday'], was(r)) for r in sub])['rate']}
+                'yesterday': _fair([(r['yesterday'], was(r)) for r in sub])['rate'],
+                'vix': _fair([(r['vix'][0] > r['vix'][1], was(r)) for r in sub])['rate'] if use_vix else None}
 
     def day_split(sub):
         neg, pos = [was(r) for r in sub if r['gex'] < 0], [was(r) for r in sub if r['gex'] >= 0]
@@ -874,14 +965,18 @@ def summarize(rows: list) -> list:
     new, found = [r for r in rs if r['day'] > DAY_TYPE_FOUND], [r for r in rs if r['day'] <= DAY_TYPE_FOUND]
     n_, f_ = day_score(new), day_score(found)
     detail = f'new days so far: {n_["hits"]} right of {n_["n"]}' + (f' · {day_split(new)}' if new else '')
+    if n_['vix'] is not None:
+        detail += f' · the guesses on them: day so far {n_["so_far"]}, yesterday {n_["yesterday"]}, VIX1D {n_["vix"]}'
     if f_['rate'] is not None:
         detail += (f' · the {f_["n"]} days it was found on, which can\'t test it: fair {f_["rate"]} ±{f_["ci"]} vs '
-                   f'{f_["so_far"]} (day so far) and {f_["yesterday"]} (yesterday), {day_split(found)}')
+                   f'{f_["so_far"]} (day so far) and {f_["yesterday"]} (yesterday)'
+                   + (f' and {f_["vix"]} (VIX1D)' if use_vix else '') + f', {day_split(found)}')
     cards.append({'key': 'day_type', 'title': 'Day type · noon net GEX',
                   'says': 'At 12:00 net GEX negative → the rest of the day runs bigger than usual; positive → smaller',
-                  'vs': 'no GEX, the better of: the day so far ran bigger than usual → so will the rest; yesterday did → so will today',
+                  'vs': 'no GEX, the better of: the day so far ran bigger than usual → so will the rest; yesterday did → so will today'
+                        + ('; VIX1D at 12:00 is above its usual → so is the rest' if use_vix else ''),
                   'cols': [{**n_, 'label': 'new days only',
-                            'base': max((x for x in (n_['so_far'], n_['yesterday']) if x is not None), default=None)}],
+                            'base': max((x for x in (n_['so_far'], n_['yesterday'], n_['vix']) if x is not None), default=None)}],
                   'detail': detail, 'days': days(new)})
 
     # flow: both kinds of move scored alike, so a falling market gives "sold" nothing

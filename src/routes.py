@@ -126,6 +126,12 @@ def register(app):
         sym = symbol.upper().replace('$', '')
         return jsonify(background._gex_by_exp.get(sym) or {'exp': [], 'strikes': [], 'gex': []})
 
+    @app.route('/api/login_warning')
+    def api_login_warning():
+        """The banner's text while the Schwab login needs renewing, else null."""
+        import background
+        return jsonify({'text': background.login_warning()})
+
     @app.route('/api/key_dates/<symbol>')
     def api_key_dates(symbol):
         """Red days (opex, month / quarter end, FOMC, CPI, jobs) for the next ~4 months,

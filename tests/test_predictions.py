@@ -223,6 +223,84 @@ def test_size_predictions_every_minute():
     assert all(r["prev"] for r in rows if r["kind"] == "size_regime"), "the no-GEX guess at every one (the 15 min before)"
 
 
+# ── the VIX1D guess ───────────────────────────────────────────────────────────
+
+def test_vix1d_is_read_from_the_last_finished_bar_and_goes_stale():
+    bars = {2: 10.0}                                                  # the 9:40-9:45 bar
+    assert P._vix_at(bars, 14) is None, "still in progress at 9:44: nothing from it yet"
+    assert P._vix_at(bars, 15) == 10.0 and P._vix_at(bars, 29) == 10.0
+    assert P._vix_at(bars, 30) is None, "15 min old: stale, like a GEX snapshot"
+    assert P._vix_at({2: 10.0, 3: 11.0}, 21) == 11.0, "the newer of two"
+    assert P._vix_at(None, 15) is None and P._vix_at({}, 15) is None
+
+
+def test_vix1d_sessions_are_read_by_bar_from_the_5_minute_file(tmp_path, monkeypatch):
+    import price_history as ph
+    monkeypatch.setattr(ph, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(P, "_vix", {"sig": None, "at": 0.0, "days": {}})
+    assert P.vix_sessions(max_age=0) == {}, "no file yet"
+    bar = lambda m, c: {"datetime": (T0 + 60 * m) * 1000, "open": c, "high": c, "low": c, "close": c, "volume": 0}
+    ph.append_new("$VIX1D", [bar(0, 9.5), bar(5, 9.8), bar(385, 12.0), bar(-5, 99.0), bar(390, 99.0)], "5m")
+    assert P.vix_sessions(max_age=0) == {DAY: {0: 9.5, 1: 9.8, 77: 12.0}}, "9:30-16:00 only"
+
+
+def test_vix1d_guess_compares_with_the_same_time_of_day_on_the_sessions_before():
+    by_day = {d: day_bars(d, 10.0, 20.0) for d in BEFORE + [DAY, "2026-10-22"]}
+    vix = {d: {2: float(i + 1), 29: 8.0} for i, d in enumerate(BEFORE)}   # 1..12 at 9:45, 8 at 12:00
+    vix[DAY] = {2: 13.0, 29: 7.0}
+    vix["2026-10-22"] = {2: 99.0, 29: 99.0}
+    guess = P.vix_guess(DAY, by_day, vix)
+    assert guess(15) == [13.0, 6.5] and guess(P.DAY_TYPE_MIN) == [7.0, 8.0], \
+        "the median of the sessions before: not the day itself, not a later one"
+    assert guess(60) is None, "no VIX1D then"
+    assert P.vix_guess(DAY, by_day, {**{d: vix[d] for d in BEFORE[:9]}, DAY: vix[DAY]})(15) is None, "9 sessions: no usual yet"
+    assert P.vix_guess(DAY, by_day, {d: vix[d] for d in BEFORE})(15) is None, "none today"
+    odd = dict(vix, **{BEFORE[-1]: {2: 50.0}})
+    assert P.vix_guess(DAY, by_day, odd)(15) == [13.0, 6.5], "one wild session doesn't move it"
+
+
+def test_size_rows_carry_the_vix1d_guess():
+    bars = bars_from([100 + (i % 3) for i in range(80)], wick=0)
+    base = {(m, h): 5.0 for h in P.HORIZONS for m in range(0, 391)}
+    snaps = [(T0 + 60 * i, {"total_gex": "1e8"}) for i in range(80)]
+    asked = []
+    rows = P.predict_size(DAY, bars, base, snaps, tl(100, 1.0, t=T0 + 60 * 14), now=T0 + 86400,
+                          vix=lambda m: asked.append(m) or ([12.0, 10.0] if m < 20 else None))
+    assert asked[:3] == [15, 16, 17], "asked for the minute of each call"
+    first = [r for r in rows if r["t"] == T0 + 900]
+    assert {r["kind"] for r in first} == {"size_regime", "size_price"} and all(r["vix"] == [12.0, 10.0] for r in first)
+    assert all(r["vix"] is None for r in rows if r["t"] >= T0 + 1200)
+    assert all(r["vix"] is None for r in P.predict_size(DAY, bars, base, snaps, [], now=T0 + 86400)), "no VIX1D given"
+
+
+def size_row(day, moved, said_bigger, prev_bigger, vix_bigger=None):
+    h = {str(m): [9, 5] if moved else [1, 5] for m in P.HORIZONS}
+    return {"kind": "size_regime", "day": day, "gex": -1 if said_bigger else 1, "predict": "bigger" if said_bigger else "smaller",
+            "h": h, "prev": [9, 5] if prev_bigger else [1, 5], "vix": None if vix_bigger is None else ([12, 10] if vix_bigger else [8, 10])}
+
+
+def test_size_card_is_compared_with_the_better_of_the_two_guesses_on_the_same_calls():
+    # 8 big moves, 2 small. GEX says bigger every time: fair 50. The last 15 min says smaller
+    # every time: fair 50. VIX1D gets all ten: fair 100
+    rows = [size_row(DAY, True, True, False, True) for _ in range(8)] + [size_row(DAY, False, True, False, False) for _ in range(2)]
+    rows += [size_row("2026-06-01", True, True, True) for _ in range(5)]          # before the app had VIX1D
+    card = next(c for c in P.summarize(rows) if c["key"] == "size_regime")
+    col = card["cols"][1]
+    assert col["n"] == 10 and card["days"] == 1, "the calls VIX1D can't make are left out"
+    assert (col["rate"], col["base_15"], col["base_vix"], col["base"]) == (50, 50, 100, 100)
+    assert (col["split_vix"]["n"], col["split_vix"]["rate"]) == (2, 0), "they disagreed on the two small moves: VIX1D was right"
+    assert "VIX1D is above its usual" in card["vs"] and "the two guesses, 30 min: last 15 min 50, VIX1D 100" in card["detail"]
+    assert "when GEX and VIX1D disagreed, GEX was right 0% (n 2)" in card["detail"]
+
+
+def test_size_card_without_any_vix1d_is_scored_as_before():
+    rows = [size_row(DAY, True, True, True) for _ in range(8)] + [size_row(DAY, False, True, False) for _ in range(2)]
+    card = next(c for c in P.summarize(rows) if c["key"] == "size_regime")
+    col = card["cols"][1]
+    assert col["n"] == 10 and col["base"] == col["base_15"] == 100 and col["base_vix"] is None
+    assert card["vs"].startswith("no GEX: the last 15 min") and "VIX1D" not in card["vs"] + card["detail"]
+
+
 # ── day type ──────────────────────────────────────────────────────────────────
 
 NOON = T0 + 60 * P.DAY_TYPE_MIN
@@ -322,6 +400,27 @@ def test_day_type_card_before_any_new_day_has_no_score():
 def test_day_type_card_leaves_out_days_the_guesses_cant_call():
     rows = [day_type_row("2026-11-02", -1, 30.0, yesterday=None), day_type_row("2026-11-03", -1, None)]
     assert next(c for c in P.summarize(rows) if c["key"] == "day_type")["cols"][0]["n"] == 0
+
+
+def test_day_type_row_carries_the_vix1d_guess():
+    bars, by_day = day_bars(DAY, 30.0, 50.0), history()
+    r = P.predict_day_type(DAY, bars, by_day, NEGATIVE, now=NOON, vix=lambda m: [15.0, 11.0] if m == P.DAY_TYPE_MIN else None)[0]
+    assert r["vix"] == [15.0, 11.0], "VIX1D at 12:00 and its usual then"
+    assert P.predict_day_type(DAY, bars, by_day, NEGATIVE, now=NOON)[0]["vix"] is None
+
+
+def test_day_type_card_counts_vix1d_among_the_guesses():
+    # GEX right on 3 of 4 new days, VIX1D on all four, the other two guesses on half
+    vix = lambda row, bigger: dict(row, vix=[12, 10] if bigger else [8, 10])
+    new = [vix(day_type_row("2026-11-02", -1, 30.0), True), vix(day_type_row("2026-11-03", -1, 30.0), True),
+           vix(day_type_row("2026-11-04", 1, 10.0), False), vix(day_type_row("2026-11-05", -1, 10.0), False),
+           day_type_row("2026-11-06", -1, 30.0)]                      # no VIX1D that day: left out
+    card = next(c for c in P.summarize(new) if c["key"] == "day_type")
+    col = card["cols"][0]
+    assert (col["n"], col["hits"], col["rate"]) == (4, 3, 75) and card["days"] == 4
+    assert (col["so_far"], col["yesterday"], col["vix"], col["base"]) == (50, 50, 100, 100), "VIX1D is the guess to beat"
+    assert "VIX1D at 12:00 is above its usual" in card["vs"]
+    assert "the guesses on them: day so far 50, yesterday 50, VIX1D 100" in card["detail"]
 
 
 # ── every minute: ± in days, and flow ─────────────────────────────────────────

@@ -131,9 +131,10 @@ _reauth_opened_at = 0.0
 
 def request_reauth(renew: bool = False) -> bool:
     """Open the Schwab login (src/auth.py, its own console window) and return True,
-    at most once per REAUTH_EVERY_SEC. auth.py exits at once if a login window is
-    already open, saves new tokens to TOKENS_FILE, and get_access_token() picks them
-    up on its next try. renew: the login still works but is near its 7 days.
+    at most once per REAUTH_EVERY_SEC. If a login window is already open auth.py
+    doesn't open another (with renew it opens the login page again). It saves new
+    tokens to TOKENS_FILE, and get_access_token() picks them up on its next try.
+    renew: the login still works but won't last through the next session.
     GEX_NO_AUTO_REAUTH=1 turns this off (scripts, tests)."""
     global _reauth_opened_at
     if os.environ.get('GEX_NO_AUTO_REAUTH') == '1' or time.time() - _reauth_opened_at < REAUTH_EVERY_SEC:
@@ -154,11 +155,16 @@ def request_reauth(renew: bool = False) -> bool:
     return False
 
 
-def login_age_days() -> float | None:
-    """Days since the last Schwab login (data/auth_state.json, written by auth.py)."""
+LOGIN_LIFE_SEC = 7 * 86400   # Schwab refresh tokens
+
+
+def login_lapses_at() -> float | None:
+    """Epoch seconds when the Schwab login lapses, 7 x 24 h after it was made
+    (data/auth_state.json, written by auth.py). Across a clock change that's an hour
+    off the login's wall clock time, so compare timestamps, not ET times."""
     try:
         with open(os.path.join(_PROJECT_DIR, 'data', 'auth_state.json')) as f:
-            return (time.time() - float(json.load(f)['logged_in_at'])) / 86400
+            return float(json.load(f)['logged_in_at']) + LOGIN_LIFE_SEC
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

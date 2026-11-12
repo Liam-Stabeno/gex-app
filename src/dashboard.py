@@ -188,6 +188,7 @@ if __name__ == '__main__':
     threading.Thread(target=market_recorder.flush_loop, daemon=True).start()   # model-training data
     threading.Thread(target=market_recorder.full_chain_loop, daemon=True).start()  # every expiration, 15 min
     threading.Thread(target=background.option_history_loop, daemon=True).start()  # Schwab option/price history
+    threading.Thread(target=background.live_history_loop, daemon=True).start()    # VIX1D through the session
 
     # Start WebSocket streamer
     _streamer = SchwabStreamer(
