@@ -990,11 +990,24 @@ def price_loop():
 
 # ── Live GEX (BS gamma from streamer quotes) ──────────────────────────────────
 
+_last_option_quote = 0.0     # time.time() of the last streamed option quote
+OPTION_STREAM_QUIET_SEC = 15 # no option quote for this long: the stream is down. The live
+                             # 0DTE pauses (its quotes would be frozen) and the page falls
+                             # back to the chain refresh (~66 s) and the heatmap poll
+
+
+def option_stream_fresh(now: float | None = None) -> bool:
+    """Has a streamed option quote come in the last OPTION_STREAM_QUIET_SEC?"""
+    return (time.time() if now is None else now) - _last_option_quote <= OPTION_STREAM_QUIET_SEC
+
+
 def on_options_quote(quote: dict):
     """
     Called on every LEVELONE_OPTIONS bid/ask tick from the streamer.
     Caches the quote and marks GEX as dirty for recompute.
     """
+    global _last_option_quote
+    _last_option_quote = time.time()
     sym = quote['symbol']
     bid = quote.get('bid', 0.0)
     ask = quote.get('ask', 0.0)
@@ -1115,12 +1128,8 @@ def live_gex_loop():
     Recomputes GEX from live streamer bid/ask every ~2 s when quotes change.
     Replaces chain-gamma with BS gamma derived from the current bid/ask mid.
     """
-    import pandas as pd
-    from datetime import date
-
     MIN_INTERVAL = 2.0
     last_push    = 0.0
-    last_log     = 0.0
 
     while True:
         _gex_dirty.wait(timeout=MIN_INTERVAL)
@@ -1130,199 +1139,224 @@ def live_gex_loop():
         if now - last_push < MIN_INTERVAL:
             time.sleep(MIN_INTERVAL - (now - last_push))
 
-        # Spot: the streamed SPX price (ticks ~1 s) while it's current, else the chain's
-        # underlying from the 60 s refresh. With only the chain's, spot was up to 60 s
-        # old: IVs were solved from live option quotes against a stale price, and each
-        # push dragged the dashboard's spot line and price back (seen 2026-10-09).
-        spot = current_spot()
-        if spot <= 0.0:
-            continue
+        if live_gex_once():
+            last_push = time.time()
 
-        today = date.today()
 
-        # Snapshot caches (avoid holding lock during BS computation)
-        meta_snap  = dict(_contract_meta)
-        oi_snap    = dict(_oi_cache)
-        quote_snap = dict(_quote_cache)
+_live_log = {'at': 0.0, 'quiet': False}   # live_gex_once's last source log, stream-quiet state
 
-        if not meta_snap or not quote_snap:
-            continue
 
-        # ── Quotes per (expiry, strike) ──────────────────────────────────
-        use_rtd = tos_rtd.is_enabled() and tos_rtd._connected
-        rtd_hits = 0
-        schwab_hits = 0
-        cells = {}       # (expiry, strike) -> {'call': (sym, meta, bid, ask), 'put': ...}
-        for sym, meta in meta_snap.items():
-            # Prefer TOS RTD bid/ask (lower latency) over Schwab streamer cache
-            if use_rtd and meta.get('tos_symbol'):
-                bid, ask = tos_rtd.get_quote(meta['tos_symbol'])
-                # Fall back to Schwab cache if RTD hasn't received a quote yet
-                if ask <= 0.0:
-                    bid, ask = quote_snap.get(sym, (0.0, 0.0))
-                    schwab_hits += 1
-                else:
-                    rtd_hits += 1
-            else:
+def live_gex_once() -> bool:
+    """One pass of the live loop: today's 0DTE GEX per strike from the streamed quotes
+    (open interest from the latest chain, gamma from the vol solved from each strike's
+    bid/ask mid and the streamed SPX price), cached for the levels and the heatmap
+    recorder (live_0dte) and pushed over SSE as a 'gex' message. The page draws the
+    heatmap's newest column from it. True when it pushed.
+
+    Paused while the option stream is quiet (option_stream_fresh): the quotes would be
+    frozen, so nothing is called live and the chain refresh stands in."""
+    import pandas as pd
+
+    use_rtd = tos_rtd.is_enabled() and tos_rtd._connected
+    quiet = not use_rtd and not option_stream_fresh()
+    if quiet != _live_log['quiet']:
+        _live_log['quiet'] = quiet
+        print('[GEX live] option stream quiet: live 0DTE paused, chain refresh only' if quiet
+              else '[GEX live] option stream back: live 0DTE resumed')
+    if quiet:
+        return False
+
+    # Spot: the streamed SPX price (ticks ~1 s) while it's current, else the chain's
+    # underlying from the 60 s refresh. With only the chain's, spot was up to 60 s
+    # old: IVs were solved from live option quotes against a stale price, and each
+    # push dragged the dashboard's spot line and price back (seen 2026-10-09).
+    spot = current_spot()
+    if spot <= 0.0:
+        return False
+
+    # Snapshot caches (avoid holding lock during BS computation)
+    meta_snap  = dict(_contract_meta)
+    oi_snap    = dict(_oi_cache)
+    quote_snap = dict(_quote_cache)
+
+    if not meta_snap or not quote_snap:
+        return False
+
+    # ── Quotes per (expiry, strike) ──────────────────────────────────
+    rtd_hits = 0
+    schwab_hits = 0
+    cells = {}       # (expiry, strike) -> {'call': (sym, meta, bid, ask), 'put': ...}
+    for sym, meta in meta_snap.items():
+        # Prefer TOS RTD bid/ask (lower latency) over Schwab streamer cache
+        if use_rtd and meta.get('tos_symbol'):
+            bid, ask = tos_rtd.get_quote(meta['tos_symbol'])
+            # Fall back to Schwab cache if RTD hasn't received a quote yet
+            if ask <= 0.0:
                 bid, ask = quote_snap.get(sym, (0.0, 0.0))
                 schwab_hits += 1
-            if not meta.get('expiry_date'):
-                continue
-            cells.setdefault((meta['expiry_date'], meta['strike']), {})[meta['side']] = (sym, meta, bid, ask)
-
-        # ── Per-contract GEX, charm, vanna ───────────────────────────────
-        # One vol per strike, solved from the OTM side (calls above spot, puts
-        # below): OTM quotes are liquid and all time value, ITM ones are mostly
-        # intrinsic and often fail to invert. Calls and puts at a strike share
-        # gamma, so the same vol serves both. If neither side inverts, fall back
-        # to Schwab's chain gamma (charm/vanna 0) rather than dropping the strike.
-        gex_0dte  = {}   # strike -> net_gex (signed: calls+, puts-)
-        gex_watch = {}   # all watched contracts (0DTE + nearest expiry) — TRUE PIN input
-        charm_abs = {}   # strike -> sum(|charm| * oi * 100 * spot)
-        vanna_abs = {}   # strike -> sum(|vanna| * oi * 100 * spot)
-        charm_flow = 0.0  # signed dealer charm exposure, $ of delta per year (+ = dealers buy)
-        map_contracts = []  # 0DTE (strike, side, oi, vol, T) for the charm map
-        n_solved = n_fallback = 0
-        T_by_exp = {}
-
-        for (expiry_str, k), sides in cells.items():
-            if expiry_str not in T_by_exp:
-                try:
-                    T_by_exp[expiry_str] = bs.t_to_close(expiry_str)
-                except Exception:
-                    T_by_exp[expiry_str] = 0.0
-            T = T_by_exp[expiry_str]
-            if T <= 0.0:
-                continue
-
-            sigma = None
-            otm, itm = ('call', 'put') if k >= spot else ('put', 'call')
-            for side in (otm, itm):
-                q = sides.get(side)
-                if not q or q[3] <= 0.0:
-                    continue
-                bid, ask = q[2], q[3]
-                mid = (bid + ask) * 0.5 if bid > 0.0 else ask * 0.5
-                sigma = bs.iv(mid, spot, k, T, _RISK_FREE, side[0])
-                if sigma is not None:
-                    break
-
-            _live_iv[(expiry_str, k)] = sigma     # for the recorder's minute bars
-            if sigma is not None:
-                g, c, v = bs.greeks(spot, k, T, _RISK_FREE, sigma)
-                n_solved += 1
             else:
-                g = c = v = None
-                n_fallback += 1
-
-            for side, (sym, meta, _, _) in sides.items():
-                oi = oi_snap.get(sym, 0)
-                if oi == 0:
-                    continue
-                gamma = g if g is not None else float(meta.get('gamma') or 0.0)
-                sign  = 1 if side == 'call' else -1
-                gex   = gamma * oi * 100 * spot * sign
-                gex_watch[k] = gex_watch.get(k, 0.0) + gex
-                if meta.get('is_0dte'):
-                    gex_0dte[k] = gex_0dte.get(k, 0.0) + gex
-                # Charm and vanna: absolute value — both calls and puts drive
-                # rehedging flows toward the pinned strike regardless of sign.
-                charm_abs[k] = charm_abs.get(k, 0.0) + abs(c or 0.0) * oi * 100 * spot
-                # Dealers long calls / short puts (bs.dealer_charm_flow). Until 2026-10-29
-                # this was +sign*charm, the opposite sign: gex_stats.CHARM_FIXED_FROM.
-                charm_flow  += bs.dealer_charm_flow(c or 0.0, oi, spot, side)
-                vanna_abs[k] = vanna_abs.get(k, 0.0) + abs(v or 0.0) * oi * 100 * spot
-                if meta.get('is_0dte') and sigma is not None:
-                    map_contracts.append((k, side, oi, sigma, T))
-
-        if not gex_0dte:
+                rtd_hits += 1
+        else:
+            bid, ask = quote_snap.get(sym, (0.0, 0.0))
+            schwab_hits += 1
+        if not meta.get('expiry_date'):
             continue
-        _live_0dte['SPX'] = (time.time(), dict(gex_0dte))
+        cells.setdefault((meta['expiry_date'], meta['strike']), {})[meta['side']] = (sym, meta, bid, ask)
 
-        def _to_df(d):
-            if not d:
-                return pd.DataFrame(columns=['strike', 'net_gex'])
-            df = pd.DataFrame(list(d.items()), columns=['strike', 'net_gex'])
-            return df.sort_values('strike').reset_index(drop=True)
+    # ── Per-contract GEX, charm, vanna ───────────────────────────────
+    # One vol per strike, solved from the OTM side (calls above spot, puts
+    # below): OTM quotes are liquid and all time value, ITM ones are mostly
+    # intrinsic and often fail to invert. Calls and puts at a strike share
+    # gamma, so the same vol serves both. If neither side inverts, fall back
+    # to Schwab's chain gamma (charm/vanna 0) rather than dropping the strike.
+    gex_0dte  = {}   # strike -> net_gex (signed: calls+, puts-)
+    gex_watch = {}   # all watched contracts (0DTE + nearest expiry) — TRUE PIN input
+    charm_abs = {}   # strike -> sum(|charm| * oi * 100 * spot)
+    vanna_abs = {}   # strike -> sum(|vanna| * oi * 100 * spot)
+    charm_flow = 0.0  # signed dealer charm exposure, $ of delta per year (+ = dealers buy)
+    map_contracts = []  # 0DTE (strike, side, oi, vol, T) for the charm map
+    n_solved = n_fallback = 0
+    T_by_exp = {}
 
-        df_0dte = _to_df(gex_0dte)
-
-        def _ser(lvl):
-            return {k: (float(v) if v is not None else None) for k, v in lvl.items()}
-
-        zero_dict = _gex_to_dict(df_0dte, spot)
-
-        # ── TRUE PIN — charm + vanna weighted composite ───────────────────
-        # Normalize each greek to [0,1] by dividing by its total across
-        # all strikes, then combine with TRUE_PIN_WEIGHTS (gex.py; backtested,
-        # see tools/pin_backtest.py).
-        gamma_total = sum(abs(v) for v in gex_watch.values()) or 1.0
-        charm_total = sum(charm_abs.values()) or 1.0
-        vanna_total = sum(vanna_abs.values()) or 1.0
-        scores = {
-            k: (TRUE_PIN_WEIGHTS['gamma'] * abs(gex_watch.get(k, 0.0)) / gamma_total
-                + TRUE_PIN_WEIGHTS['charm'] * charm_abs.get(k, 0.0) / charm_total
-                + TRUE_PIN_WEIGHTS['vanna'] * vanna_abs.get(k, 0.0) / vanna_total)
-            for k in gex_watch
-        }
-        # sticky: only move when a new strike clearly beats the current one, and has
-        # done so for TRUE_PIN_CONFIRM_SEC (an unwatched current strike switches at once)
-        cur_pin = _last_true_pin.get('SPX')
-        cur_pin = cur_pin if cur_pin in scores else None
-        pin_enhanced = confirmed_pick(pick_with_hysteresis(scores, cur_pin), cur_pin,
-                                      _true_pin_pending, time.time())
-
-        with _cache_lock:
-            existing = dict(_cache.get('$SPX', {}))
-        # Only 0DTE is recomputed live: the stream covers just today's book plus
-        # the top strikes of one other expiry, so ALL EXPIRATIONS keeps the full
-        # chain from the 60 s refresh. TRUE PIN is injected into its levels.
-        multi_dict       = existing.get('multi') or {'strikes': [], 'net_gex': []}
-        levels_multi_ser = dict(existing.get('levels_multi') or {})
-        levels_multi_ser['pin_enhanced'] = float(pin_enhanced) if pin_enhanced is not None else None
-        if pin_enhanced is not None:
-            _last_true_pin['SPX'] = float(pin_enhanced)
-        _last_charm_flow['SPX'] = charm_flow / (365.0 * 24)
-        if map_contracts and time.time() - _charm_map.get('SPX', (0, None))[0] >= CHARM_MAP_EVERY_SEC:
+    for (expiry_str, k), sides in cells.items():
+        if expiry_str not in T_by_exp:
             try:
-                _charm_map['SPX'] = (time.time(), charm_map.charm_map(map_contracts, spot))
-                _record_charm('SPX', spot, _charm_map['SPX'][1], map_contracts, charm_flow / (365.0 * 24))
-            except Exception as e:
-                print(f'[charm map] {e}')
-        total_gex = float(sum(multi_dict.get('net_gex') or [])) + float(df_0dte['net_gex'].sum())
+                T_by_exp[expiry_str] = bs.t_to_close(expiry_str)
+            except Exception:
+                T_by_exp[expiry_str] = 0.0
+        T = T_by_exp[expiry_str]
+        if T <= 0.0:
+            continue
 
-        data = {
-            **existing,                     # keeps ddoi, odte_date and other chain fields
-            'symbol':       'SPX',
-            'spot':         spot,
-            'total_gex':    total_gex,
-            'regime':       'POSITIVE' if total_gex > 0 else 'NEGATIVE',
-            'levels_multi': levels_multi_ser,
-            'levels_0dte':  _ser(_sticky_0dte(find_key_levels(df_0dte, spot), df_0dte, spot)),
-            'multi':        multi_dict,
-            'zero':         zero_dict,
-            'has_0dte':     True,
-            'updated':      datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-            'live':         True,   # flag so dashboard knows 0DTE is BS-derived
-            # Hedge flow from charm alone, $ per hour of clock time (+ = dealers buy).
-            # Whether its sign calls the move into the close is open: the 2026-06..10
-            # backtest (tools/pin_backtest.py) and the live record disagree (see the
-            # dashboard's tooltip).
-            'charm_flow_per_hr': charm_flow / (365.0 * 24),
-            # the 0DTE charm flow at each price near spot, and where it turns (charm_map.py)
-            'charm_map': _charm_map.get('SPX', (0, None))[1],
-        }
-        data.pop('last_session', None)  # live data is never the after-hours fallback
+        sigma = None
+        otm, itm = ('call', 'put') if k >= spot else ('put', 'call')
+        for side in (otm, itm):
+            q = sides.get(side)
+            if not q or q[3] <= 0.0:
+                continue
+            bid, ask = q[2], q[3]
+            mid = (bid + ask) * 0.5 if bid > 0.0 else ask * 0.5
+            sigma = bs.iv(mid, spot, k, T, _RISK_FREE, side[0])
+            if sigma is not None:
+                break
 
-        with _cache_lock:
-            _cache['$SPX'] = data
+        _live_iv[(expiry_str, k)] = sigma     # for the recorder's minute bars
+        if sigma is not None:
+            g, c, v = bs.greeks(spot, k, T, _RISK_FREE, sigma)
+            n_solved += 1
+        else:
+            g = c = v = None
+            n_fallback += 1
 
-        sse.push({'type': 'gex', 'symbol': 'SPX', **data})
-        last_push = time.time()
-        if last_push - last_log >= 60:      # every 2 s was ~13k log lines a day
-            last_log = last_push
-            src = f'RTD:{rtd_hits} Schwab:{schwab_hits}' if use_rtd else f'Schwab:{schwab_hits}'
-            print(f'[GEX live] quote sources — {src}  vol solved {n_solved} / Schwab gamma fallback {n_fallback}')
+        for side, (sym, meta, _, _) in sides.items():
+            oi = oi_snap.get(sym, 0)
+            if oi == 0:
+                continue
+            gamma = g if g is not None else float(meta.get('gamma') or 0.0)
+            sign  = 1 if side == 'call' else -1
+            gex   = gamma * oi * 100 * spot * sign
+            gex_watch[k] = gex_watch.get(k, 0.0) + gex
+            if meta.get('is_0dte'):
+                gex_0dte[k] = gex_0dte.get(k, 0.0) + gex
+            # Charm and vanna: absolute value — both calls and puts drive
+            # rehedging flows toward the pinned strike regardless of sign.
+            charm_abs[k] = charm_abs.get(k, 0.0) + abs(c or 0.0) * oi * 100 * spot
+            # Dealers long calls / short puts (bs.dealer_charm_flow). Until 2026-10-29
+            # this was +sign*charm, the opposite sign: gex_stats.CHARM_FIXED_FROM.
+            charm_flow  += bs.dealer_charm_flow(c or 0.0, oi, spot, side)
+            vanna_abs[k] = vanna_abs.get(k, 0.0) + abs(v or 0.0) * oi * 100 * spot
+            if meta.get('is_0dte') and sigma is not None:
+                map_contracts.append((k, side, oi, sigma, T))
+
+    if not gex_0dte:
+        return False
+    _live_0dte['SPX'] = (time.time(), dict(gex_0dte))
+
+    def _to_df(d):
+        if not d:
+            return pd.DataFrame(columns=['strike', 'net_gex'])
+        df = pd.DataFrame(list(d.items()), columns=['strike', 'net_gex'])
+        return df.sort_values('strike').reset_index(drop=True)
+
+    df_0dte = _to_df(gex_0dte)
+
+    def _ser(lvl):
+        return {k: (float(v) if v is not None else None) for k, v in lvl.items()}
+
+    zero_dict = _gex_to_dict(df_0dte, spot)
+
+    # ── TRUE PIN — charm + vanna weighted composite ───────────────────
+    # Normalize each greek to [0,1] by dividing by its total across
+    # all strikes, then combine with TRUE_PIN_WEIGHTS (gex.py; backtested,
+    # see tools/pin_backtest.py).
+    gamma_total = sum(abs(v) for v in gex_watch.values()) or 1.0
+    charm_total = sum(charm_abs.values()) or 1.0
+    vanna_total = sum(vanna_abs.values()) or 1.0
+    scores = {
+        k: (TRUE_PIN_WEIGHTS['gamma'] * abs(gex_watch.get(k, 0.0)) / gamma_total
+            + TRUE_PIN_WEIGHTS['charm'] * charm_abs.get(k, 0.0) / charm_total
+            + TRUE_PIN_WEIGHTS['vanna'] * vanna_abs.get(k, 0.0) / vanna_total)
+        for k in gex_watch
+    }
+    # sticky: only move when a new strike clearly beats the current one, and has
+    # done so for TRUE_PIN_CONFIRM_SEC (an unwatched current strike switches at once)
+    cur_pin = _last_true_pin.get('SPX')
+    cur_pin = cur_pin if cur_pin in scores else None
+    pin_enhanced = confirmed_pick(pick_with_hysteresis(scores, cur_pin), cur_pin,
+                                  _true_pin_pending, time.time())
+
+    with _cache_lock:
+        existing = dict(_cache.get('$SPX', {}))
+    # Only 0DTE is recomputed live: the stream covers just today's book plus
+    # the top strikes of one other expiry, so ALL EXPIRATIONS keeps the full
+    # chain from the 60 s refresh. TRUE PIN is injected into its levels.
+    multi_dict       = existing.get('multi') or {'strikes': [], 'net_gex': []}
+    levels_multi_ser = dict(existing.get('levels_multi') or {})
+    levels_multi_ser['pin_enhanced'] = float(pin_enhanced) if pin_enhanced is not None else None
+    if pin_enhanced is not None:
+        _last_true_pin['SPX'] = float(pin_enhanced)
+    _last_charm_flow['SPX'] = charm_flow / (365.0 * 24)
+    if map_contracts and time.time() - _charm_map.get('SPX', (0, None))[0] >= CHARM_MAP_EVERY_SEC:
+        try:
+            _charm_map['SPX'] = (time.time(), charm_map.charm_map(map_contracts, spot))
+            _record_charm('SPX', spot, _charm_map['SPX'][1], map_contracts, charm_flow / (365.0 * 24))
+        except Exception as e:
+            print(f'[charm map] {e}')
+    total_gex = float(sum(multi_dict.get('net_gex') or [])) + float(df_0dte['net_gex'].sum())
+
+    data = {
+        **existing,                     # keeps ddoi, odte_date and other chain fields
+        'symbol':       'SPX',
+        'spot':         spot,
+        'total_gex':    total_gex,
+        'regime':       'POSITIVE' if total_gex > 0 else 'NEGATIVE',
+        'levels_multi': levels_multi_ser,
+        'levels_0dte':  _ser(_sticky_0dte(find_key_levels(df_0dte, spot), df_0dte, spot)),
+        'multi':        multi_dict,
+        'zero':         zero_dict,
+        'has_0dte':     True,
+        'updated':      datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'live':         True,   # flag so dashboard knows 0DTE is BS-derived
+        # Hedge flow from charm alone, $ per hour of clock time (+ = dealers buy).
+        # Whether its sign calls the move into the close is open: the 2026-06..10
+        # backtest (tools/pin_backtest.py) and the live record disagree (see the
+        # dashboard's tooltip).
+        'charm_flow_per_hr': charm_flow / (365.0 * 24),
+        # the 0DTE charm flow at each price near spot, and where it turns (charm_map.py)
+        'charm_map': _charm_map.get('SPX', (0, None))[1],
+    }
+    data.pop('last_session', None)  # live data is never the after-hours fallback
+
+    with _cache_lock:
+        _cache['$SPX'] = data
+
+    sse.push({'type': 'gex', 'symbol': 'SPX', **data})
+    now = time.time()
+    if now - _live_log['at'] >= 60:      # every 2 s was ~13k log lines a day
+        _live_log['at'] = now
+        src = f'RTD:{rtd_hits} Schwab:{schwab_hits}' if use_rtd else f'Schwab:{schwab_hits}'
+        print(f'[GEX live] quote sources — {src}  vol solved {n_solved} / Schwab gamma fallback {n_fallback}')
+    return True
 
 
 # ── Streamer callbacks ────────────────────────────────────────────────────────
