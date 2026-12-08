@@ -635,6 +635,12 @@
             <span class="rtd-slider"></span>
         </label>
         <span id="rtd-quotes-text" style="color:#8a8a9c"></span>
+        <span style="color:#333">│</span>
+        <span id="wake-status-text">WAKE PC: checking...</span>
+        <label class="rtd-toggle" title="Wake the PC on weekdays a few minutes before the dashboard's daily start (the 'GEXDashboard Wake' task). Needs Windows wake timers on.">
+            <input type="checkbox" id="wake-toggle-input" onchange="onWakeToggle()">
+            <span class="rtd-slider"></span>
+        </label>
     </div>
 
     <div id="odte-countdown-bar">
@@ -3968,6 +3974,51 @@
         if (!PANEL) {
             fetchRtdStatus();
             setInterval(fetchRtdStatus, 5000);
+        }
+
+        // ── WAKE PC: the 'GEXDashboard Wake' task (src/wake_task.py) ────────────
+        // Wakes the PC Mon-Fri a few minutes before the GEXDashboard task starts the app
+        // (09:14 ET), which can't wake it itself. Off = the task disabled.
+        function applyWake(s) {
+            const chk = document.getElementById('wake-toggle-input'), text = document.getElementById('wake-status-text');
+            if (!chk || !text) return;
+            if (!s || s.error) {
+                text.textContent = 'WAKE PC: ' + (s ? 'error' : 'unknown');
+                text.title = s?.error || 'Could not read the wake task';
+                text.style.color = '#ff8800';
+                return;
+            }
+            chk.checked = !!s.on;
+            const timersOff = s.wake_timers !== 'on';
+            text.textContent = s.on ? `WAKE PC: ${s.at_et || s.at} ET Mon-Fri${timersOff ? ' · Windows wake timers OFF' : ''}` : 'WAKE PC: off';
+            text.style.color = !s.on ? '#9a9aac' : timersOff ? '#ff8800' : '#00ff88';
+            text.title = (s.on ? `Wakes the PC at ${s.at_et} ET, before the app's ${s.main_at_et || '?'} ET start. ` : 'The PC is not woken for the app\'s daily start. ')
+                + (timersOff ? 'Windows wake timers are off, so it cannot wake the PC: Power Options > Change plan settings > Advanced > Sleep > Allow wake timers > Enable.' : 'Windows wake timers: on.');
+        }
+        async function fetchWake() {
+            try {
+                const res = await fetch('/api/wake');
+                applyWake(await res.json());
+            } catch (_) { applyWake(null); }
+        }
+        async function onWakeToggle() {
+            const chk = document.getElementById('wake-toggle-input');
+            const want = chk.checked;
+            chk.disabled = true;
+            document.getElementById('wake-status-text').textContent = want ? 'WAKE PC: turning on...' : 'WAKE PC: turning off...';
+            let s = null;
+            try {
+                const res = await fetch('/api/wake', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                       body: JSON.stringify({ on: want }) });
+                s = await res.json();
+            } catch (_) {}
+            applyWake(s);
+            if (!s || s.error) chk.checked = !want;    // nothing changed: the switch goes back
+            chk.disabled = false;
+        }
+        if (!PANEL) {
+            fetchWake();
+            setInterval(fetchWake, 10 * 60000);   // Windows' own settings: rarely change
         }
 
         // Schwab login about to lapse, or lapsed: up in every window until the new login
