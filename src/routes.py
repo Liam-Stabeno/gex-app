@@ -253,6 +253,22 @@ def register(app):
     def api_rtd_toggle():
         return jsonify(tos_rtd.toggle())
 
+    @app.route('/api/wake', methods=['GET', 'POST'])
+    def api_wake():
+        """The WAKE PC switch: the 'GEXDashboard Wake' task that wakes the PC before the
+        app's daily start (wake_task.py). POST takes JSON {"on": true|false} only (a page on
+        another site can't send that without the browser asking first)."""
+        import wake_task
+        try:
+            if request.method == 'POST':
+                body = request.get_json(silent=True) if request.is_json else None
+                if not isinstance(body, dict) or not isinstance(body.get('on'), bool):
+                    return jsonify({'error': 'send JSON {"on": true or false}'}), 400
+                return jsonify(wake_task.set_wake(body['on']))
+            return jsonify(wake_task.status())
+        except Exception as e:
+            return jsonify({'error': str(e)}), 500
+
     @app.route('/api/rtd/quotes')
     def api_rtd_quotes():
         """Debug: show all live RTD quotes (bid/ask per TOS symbol)."""
