@@ -1441,11 +1441,13 @@
             } catch (e) { console.warn('[trail history]', e); }
         }
 
+        // ── LIVE HEAT START (node tests/live_heat.test.js loads this block) ──
         // ── Gamma zones: net GEX by strike over time, drawn behind the candles ──
         // Green = positive gamma (dealer hedging dampens moves: price slows / sticks),
         // red = negative gamma (hedging amplifies: price speeds up). Columns are the
-        // snapshots in data/gex_grid_*.jsonl (about one a minute); the last one runs to the
-        // right edge. The live chart also shows the past session it has candles for.
+        // snapshots in data/gex_grid_*.jsonl (about one a minute), then the live columns
+        // from the stream for the minutes after them; the last one runs to the right edge.
+        // The live chart also shows the past session it has candles for.
         // Heatmap cell colour: brighter = bigger |GEX|. Opacity AND colour both rise with
         // r = |GEX| / that day's biggest (linear, so strength still reads true): small
         // strikes are a faint dark green / red, the biggest glow neon. Negative zones keep
@@ -1461,11 +1463,15 @@
         }
         const zoneStyle = (positive, r) =>
             _zoneStyles[positive ? 'pos' : 'neg'][Math.min(ZONE_STEPS, Math.round(r * ZONE_STEPS))];
+        // a column's 3 strongest strikes (walls), as indexes, strongest first
+        const rank3Of = col => col.map((g, i) => [Math.abs(g), i])
+            .filter(([m]) => m > 0).sort((a, b) => b[0] - a[0]).slice(0, 3).map(([, i]) => i);
 
         class GammaZones {
             constructor(bucketSec) {
                 this._bucketSec = bucketSec;
                 this._data = null; this._mode = 'all';
+                this._liveCols = []; this._liveFresh = false; this._liveDraw = null;
                 this._view = { zOrder: () => 'bottom', renderer: () => ({ draw: t => this._draw(t) }) };
             }
             attached({ chart, series, requestUpdate }) { this._chart = chart; this._series = series; this._req = requestUpdate; }
@@ -1473,26 +1479,52 @@
             updateAllViews() {}
             paneViews() { return [this._view]; }
             setAirPockets(air) { this._air = air || []; this._req && this._req(); }
-            // Live GEX by strike ({all: Map, odte: Map}, from the 2 s GEX updates) for the
-            // current strip, from the latest candle to the right edge. null = none (replay).
-            setLive(live) { this._live = live; this._req && this._req(); }
+            // Live columns: the streamed GEX by strike ({t: epoch s, all: Map, odte: Map}, from
+            // the ~2 s 'gex' pushes; liveHeatCols picks them) for the minutes after the latest
+            // snapshot, oldest first. fresh: the stream is current (draws the "now" divider).
+            // [] = none (replay, or the poll has caught up with what the stream sent).
+            setLiveCols(cols, fresh) {
+                this._liveCols = cols || []; this._liveFresh = !!fresh;
+                this._buildLive(); this._req && this._req();
+            }
             setWallStyle(style) { this._wallStyle = style; this._req && this._req(); }
-            // every strike's GEX now (live values where there are any, else the latest
-            // snapshot): [{strike, gex}]
+            // every strike's GEX now (the newest column: live where the stream has the
+            // strike, else the latest snapshot): [{strike, gex}]
             currentValues() {
                 const d = this._data, cols = d && d[this._mode];
                 if (!cols || !cols.length) return [];
-                const live = this._liveFor(this._mode), last = cols[cols.length - 1];
-                return d.strikes.map((k, i) => ({ strike: k, gex: live && live.has(k) ? live.get(k) : last[i] }));
+                const L = this._liveDraw, now = L ? L.cols[L.cols.length - 1] : cols[cols.length - 1];
+                return d.strikes.map((k, i) => ({ strike: k, gex: now[i] }));
             }
             // the 3 strongest strikes now: [{strike, gex}], strongest first
             currentTop3() {
                 return this.currentValues().filter(p => p.gex).sort((a, b) => Math.abs(b.gex) - Math.abs(a.gex)).slice(0, 3);
             }
-            // Week has no live feed of its own: live 0DTE plus the latest snapshot's later
-            // expirations through Friday (those only change with the 60 s chain refresh)
-            _liveFor(mode) {
-                const L = this._live, d = this._data;
+            // The live columns for the current mode, as snapshot-shaped columns (one value
+            // per strike, the latest snapshot's where the stream has none) plus their walls.
+            // Each is built once per data / mode change (the poll's, a minute apart) and
+            // kept on its column: only the minute in progress changes with each push.
+            _buildLive() {
+                const d = this._data, cols = d && d[this._mode], mode = this._mode;
+                this._liveDraw = null;
+                if (!cols || !cols.length || !this._liveCols.length) return;
+                const last = cols[cols.length - 1];
+                const built = this._liveCols.map(c => {
+                    if (!c._b || c._b.d !== d || c._b.mode !== mode) {
+                        const m = this._liveMap(c, mode);
+                        const col = m ? d.strikes.map((k, i) => (m.has(k) ? m.get(k) : last[i])) : last.slice();
+                        c._b = { d, mode, col, rank3: rank3Of(col) };
+                    }
+                    return c._b;
+                });
+                this._liveDraw = { times: this._liveCols.map(c => c.t), cols: built.map(b => b.col), rank3: built.map(b => b.rank3) };
+            }
+            // One live column's GEX by strike in a mode (a Map), or null when the stream has
+            // none for it. Week has no live feed of its own: live 0DTE plus the latest
+            // snapshot's later expirations through Friday (those only change with the 60 s
+            // chain refresh)
+            _liveMap(L, mode) {
+                const d = this._data;
                 if (!L) return null;
                 if (L[mode]) return L[mode];
                 // a red day's expiration that is today's 0DTE: the same contracts, so the live 0DTE
@@ -1524,22 +1556,25 @@
                     : data.rebuilt_until != null && data.times[c] <= data.rebuilt_until);
                 // the 3 strongest strikes per column (walls), strongest first, once per data
                 // change, not per frame
-                this._rank3 = cols.map(col => col.map((g, i) => [Math.abs(g), i])
-                    .filter(([m]) => m > 0).sort((a, b) => b[0] - a[0]).slice(0, 3).map(([, i]) => i));
+                this._rank3 = cols.map(rank3Of);
+                this._buildLive();
                 this._req && this._req();
             }
             _draw(target) {
-                const d = this._data, cols = d && d[this._mode];
-                if (!cols || !cols.length || !this._chart) return;
+                const d = this._data, snaps = d && d[this._mode];
+                if (!snaps || !snaps.length || !this._chart) return;
                 const ts = this._chart.timeScale(), series = this._series;
                 const bucket = this._bucketSec();
-                const xs = d.times.map(t => ts.timeToCoordinate(Math.floor(t / bucket) * bucket));
+                const at = t => ts.timeToCoordinate(Math.floor(t / bucket) * bucket);
+                // the snapshots, then the live columns after them (on the latest snapshot's
+                // scale). A later column at the same x (a bigger timeframe's bucket) wins it.
+                const L = this._liveDraw, nSnap = snaps.length;
+                const cols = L ? snaps.concat(L.cols) : snaps;
+                const xs = d.times.map(at).concat(L ? L.times.map(at) : []);
+                const colMax = c => this._colMax[Math.min(c, nSnap - 1)];
                 const ks = d.strikes;
                 target.useBitmapCoordinateSpace(({ context: ctx, bitmapSize, horizontalPixelRatio: hr, verticalPixelRatio: vr }) => {
-                    const live = this._liveFor(this._mode);
-                    const lastCandle = series.data().at(-1)?.time;
-                    const liveXc = live && lastCandle != null ? ts.timeToCoordinate(lastCandle) : null;
-                    const edge = liveXc != null ? Math.round(liveXc * hr) : bitmapSize.width;   // snapshots end here
+                    const edge = bitmapSize.width;                 // the newest column runs to here
                     const fill = (x0, w, i, g, max) => {
                         if (!g) return;
                         const r = Math.abs(g) / max;
@@ -1565,23 +1600,22 @@
                         const x1 = Math.min(edge, xEnd == null ? edge : Math.round(xEnd * hr));
                         if (x1 <= 0 || x0 >= bitmapSize.width || x1 <= x0) continue;   // off screen
                         const w  = Math.max(1, x1 - x0);
-                        for (let i = 0; i < ks.length; i++) fill(x0, w, i, cols[c][i], this._colMax[c]);
+                        for (let i = 0; i < ks.length; i++) fill(x0, w, i, cols[c][i], colMax(c));
                     }
 
-                    // Live strip: GEX as of now (updates every ~2 s), from the latest candle
-                    // to the right edge. Strikes without a live value keep the last snapshot's.
-                    if (liveXc != null && edge < bitmapSize.width) {
-                        const lastCol = cols[cols.length - 1], lastMax = this._colMax[cols.length - 1];
-                        const wL = bitmapSize.width - edge;
-                        for (let i = 0; i < ks.length; i++) {
-                            const g = live.has(ks[i]) ? live.get(ks[i]) : lastCol[i];
-                            fill(edge, wL, i, g, lastMax);
+                    // "now" divider at the latest candle while the stream is live (the column
+                    // from there to the right edge moves with each ~2 s push). Without it the
+                    // heatmap is the poll's.
+                    if (L && this._liveFresh) {
+                        const lastCandle = series.data().at(-1)?.time;
+                        const xc = lastCandle != null ? ts.timeToCoordinate(lastCandle) : null;
+                        if (xc != null) {
+                            ctx.fillStyle = 'rgba(0,212,255,0.35)';
+                            ctx.fillRect(Math.round(xc * hr), 0, Math.max(1, Math.round(hr)), bitmapSize.height);
                         }
-                        ctx.fillStyle = 'rgba(0,212,255,0.35)';           // "now" divider
-                        ctx.fillRect(edge, 0, Math.max(1, Math.round(hr)), bitmapSize.height);
                     }
 
-                    // Air pockets (latest snapshot): near-zero gamma, price travels easily
+                    // Air pockets (the levels now): near-zero gamma, price travels easily
                     const lastX = xs.filter(x => x != null).pop();
                     if (lastX != null && this._air && this._air.length) {
                         const x0 = Math.round(lastX * hr), wA = bitmapSize.width - x0;
@@ -1630,10 +1664,10 @@
                         for (let n = c + 1; n < xs.length; n++) if (xs[n] != null) return Math.min(edge, Math.round(xs[n] * hr));
                         return edge;
                     };
-                    // gold / silver / bronze through each snapshot by rank; one stroke per run
-                    // of the same strike at the same rank. The strip right of "now" uses the
-                    // current ranking.
-                    const rank3 = this._rank3 || [];
+                    // gold / silver / bronze through each column by rank; one stroke per run
+                    // of the same strike at the same rank (the newest column's run reaches
+                    // the right edge: the current ranking)
+                    const rank3 = (this._rank3 || []).concat(L ? L.rank3 : []);
                     ctx.lineWidth = Math.max(2, Math.round(2 * hr));
                     for (let r = 0; r < 3; r++) {
                         ctx.strokeStyle = MEDAL_COLORS[r];
@@ -1656,19 +1690,41 @@
                         }
                         if (run) flush(lastC);
                     }
-                    if (liveXc != null && edge < bitmapSize.width) {
-                        const idx = new Map(ks.map((k, i) => [k, i]));
-                        this.currentTop3().forEach((w, r) => {
-                            const y = cells[idx.get(w.strike)];
-                            if (!y) return;
-                            const ym = y[0] + y[1] / 2;
-                            ctx.strokeStyle = MEDAL_COLORS[r];
-                            ctx.beginPath(); ctx.moveTo(edge, ym); ctx.lineTo(bitmapSize.width, ym); ctx.stroke();
-                        });
-                    }
                 });
             }
         }
+
+        // ── Live heatmap columns: the streamed 0DTE, the poll as the fallback ──────────
+        // Each live 'gex' push (about every 2 s: background.live_gex_once, 0DTE GEX from the
+        // streamed option quotes) is the column for its minute; the newest push in a minute
+        // wins. The poll (/api/gex_heatmap: the recorded snapshots, about one a minute) wins
+        // every minute it has, except the minute in progress while a push is newer than its
+        // snapshot, so the history the chart keeps is what a reload shows. No push for
+        // LIVE_STALE_MS (the browser's stream dropped, or the server paused the live 0DTE
+        // because the option quotes stopped): the columns already drawn stay until the poll
+        // has those minutes, nothing new is live, and the poll comes every
+        // HEAT_POLL_FALLBACK_MS in the session instead of HEAT_POLL_MS.
+        const LIVE_STALE_MS = 15000, HEAT_POLL_MS = 60000, HEAT_POLL_FALLBACK_MS = 15000;
+        const LIVE_COLS_MAX = 420;     // a whole session of minutes, for a poll that never answers
+        // add one push ({all: Map, odte: Map}, at epoch second t, on ET date day) to the state
+        // {day, cols}; a new day starts empty
+        function liveHeatAdd(state, t, L, day) {
+            if (state.day !== day) { state.day = day; state.cols = []; }
+            const col = { t, all: L.all, odte: L.odte };
+            const last = state.cols[state.cols.length - 1];
+            if (last && Math.floor(last.t / 60) === Math.floor(t / 60)) state.cols[state.cols.length - 1] = col;
+            else state.cols.push(col);
+            if (state.cols.length > LIVE_COLS_MAX) state.cols.splice(0, state.cols.length - LIVE_COLS_MAX);
+        }
+        // the live columns to draw after the poll's snapshots, the last at lastSnapT (epoch s):
+        // the minutes the poll hasn't recorded, and the newest push if it's newer than that
+        // snapshot (the minute in progress)
+        function liveHeatCols(cols, lastSnapT) {
+            if (lastSnapT == null) return cols.slice();
+            const m = Math.floor(lastSnapT / 60);
+            return cols.filter((c, i) => Math.floor(c.t / 60) > m || (i === cols.length - 1 && c.t > lastSnapT));
+        }
+        // ── LIVE HEAT END ──
 
         // ── Walls: Medals / Off ────────────────────────────────────────────────
         // Medals: the strongest strike gold, then silver, bronze, with each one's current size
@@ -1755,7 +1811,7 @@
         }
 
         let _heatmap  = null;          // what the chart draws: past days + today, or the replayed day
-        let _heatmapDay  = null;       // today (or the replayed day), refetched every minute
+        let _heatmapDay  = null;       // today (or the replayed day), polled every minute (15 s with no stream)
         let _heatmapPast = [];         // finished sessions the live chart has candles for, oldest first
         let _heatmapPastFor = null;    // the ET date those were loaded on
         let _zoneMode = 'all';
@@ -1827,7 +1883,31 @@
             _heatmap = past.length ? joinHeatmaps(_heatmapDay ? [...past, _heatmapDay] : past) : _heatmapDay;
             renderRedZoneButtons(_heatmapDay?.red);
             priceCharts.SPX?.zones?.setData(_zoneMode === 'off' ? null : _heatmap, _zoneMode);
+            showLiveHeat();
+        }
+
+        // The streamed columns after today's latest snapshot (see liveHeatAdd). Live chart
+        // only, and only once today has a snapshot to sit beside (the first ~minute after
+        // the open shows nothing new: no strikes yet for the stream's to fill in).
+        const _liveHeat = { day: null, cols: [], at: 0 };   // at: Date.now() of the last live push
+        let _liveHeatWasFresh = false, _heatmapAt = 0;      // _heatmapAt: the last poll's start
+        const liveHeatFresh = () => Date.now() - _liveHeat.at <= LIVE_STALE_MS;
+        function showLiveHeat() {
+            const z = priceCharts.SPX?.zones;
+            const t = _heatmapDay?.times || [];
+            const lastSnap = t.length ? t[t.length - 1] : null;
+            const today = !_replayDate && lastSnap != null && etDate(new Date(lastSnap * 1000)) === _liveHeat.day;
+            if (today) _liveHeat.cols = liveHeatCols(_liveHeat.cols, lastSnap);   // the poll has the rest
+            if (z) z.setLiveCols(today ? _liveHeat.cols : [], liveHeatFresh());
             updateMedalLabels();
+        }
+        // every 2 s: the "now" divider off (or back on) when the stream stops (or returns),
+        // and the poll, faster while the session has no stream
+        function liveHeatTick() {
+            const fresh = liveHeatFresh();
+            if (fresh !== _liveHeatWasFresh) { _liveHeatWasFresh = fresh; showLiveHeat(); }
+            const every = !_replayDate && !fresh && !marketClosed() ? HEAT_POLL_FALLBACK_MS : HEAT_POLL_MS;
+            if (Date.now() - _heatmapAt >= every) fetchHeatmap();
         }
 
         // The finished sessions the chart has candles for (it shows the last two): loaded once
@@ -1907,6 +1987,7 @@
         }
 
         async function fetchHeatmap() {
+            _heatmapAt = Date.now();
             try {
                 const res = await fetch('/api/gex_heatmap/SPX' + replayQ('?'));
                 if (!res.ok) return;
@@ -3501,7 +3582,9 @@
             } catch (e) { console.warn('[gex horizon]', e); }
         }
 
-        function updateGexDiv(symbol, data) {
+        // pushed: it came over the stream (a polled payload can be a live one the server has
+        // stopped updating, so only pushes count as live for the heatmap)
+        function updateGexDiv(symbol, data, pushed = false) {
             _lastGexData[symbol] = data;
             if (data.live) _liveGexAt[symbol] = Date.now();
             // Store levels for price chart overlay (include spot for ES basis calc)
@@ -3530,17 +3613,19 @@
                 renderRegimeChip();
             }
 
-            // Live gamma-zone strip: all expiries = chain ex-0DTE (60 s) + live 0DTE (2 s)
-            if (symbol === 'SPX' && priceCharts.SPX?.zones) {
-                if (_replayDate || data.last_session) {
-                    priceCharts.SPX.zones.setLive(null);
-                } else {
+            // Live gamma-zone column: all expiries = chain ex-0DTE (60 s) + live 0DTE (2 s).
+            // Only the live loop's pushes: a chain payload (the poll's, while the stream is
+            // down) is already in the heatmap poll's snapshots.
+            if (symbol === 'SPX') {
+                if (pushed && data.live && !data.last_session) {
                     const odte = new Map((data.zero?.strikes || []).map((k, i) => [Number(k), data.zero.net_gex[i]]));
                     const all  = new Map(odte);
                     (data.multi?.strikes || []).forEach((k, i) => all.set(Number(k), (all.get(Number(k)) || 0) + data.multi.net_gex[i]));
-                    priceCharts.SPX.zones.setLive({ all, odte });
+                    _liveHeat.at = Date.now();
+                    _liveHeatWasFresh = true;
+                    liveHeatAdd(_liveHeat, Math.floor(_liveHeat.at / 1000), { all, odte }, etDate());
                 }
-                updateMedalLabels();
+                showLiveHeat();
             }
 
             renderGexPair(symbol);
@@ -3720,7 +3805,7 @@
                     if (_heatmap) priceCharts.SPX.zones.setData(_heatmap, _zoneMode);
                     _medalLines = [];                  // a new candle series: the old labels went with the old one
                     _keyLines = [];
-                    updateMedalLabels();
+                    showLiveHeat();                    // the streamed columns, then the medal labels
                     fetchGammaLevels();
                 }
             }
@@ -4113,7 +4198,7 @@
                     updatePriceCandle(msg.symbol, msg);
                 }
                 if (msg.type === 'gex') {
-                    if (msg.symbol && !msg.error) updateGexDiv(msg.symbol, msg);
+                    if (msg.symbol && !msg.error) updateGexDiv(msg.symbol, msg, true);
                 }
                 if (msg.type === 'flow_alert') {
                     addFlowAlert(msg);
@@ -4584,7 +4669,7 @@
             fetchLevelHistory();
             setInterval(fetchLevelHistory, 60000);
             fetchHeatmap();
-            setInterval(fetchHeatmap, 60000);
+            setInterval(liveHeatTick, 2000);   // the poll: every 60 s, 15 s while the session has no stream
             setInterval(() => { if (!_replayDate) fetchGammaLevels(); }, 2000);   // live 0DTE: moves every ~2 s
             setInterval(fetchEsVolume, 15000);
             loadReplayDays();
