@@ -1,92 +1,67 @@
 """
-ThinkorSwim RTD (Real-Time Data) COM client.
+thinkorswim RTD (Real-Time Data) client: bid / ask for the option contracts the live GEX loop
+watches, read from the running thinkorswim (the feed Excel's =RTD("tos.rtd", ...) uses).
 
-Architecture
-------------
-- tos.rtd is InprocServer32 (RTDService.dll inside TOS install)
-- Dispatch("tos.rtd") loads the DLL into our process — works without Excel
-- ServerStart() requires an IRTDUpdateEvent COM callback; we try multiple
-  strategies to satisfy it (or skip it if ConnectData works without it)
-- ConnectData() subscribes to BID + ASK for each symbol
-- RefreshData() polled every ~100 ms
-- Thread-safe _quotes dict readable from any thread via get_quote()
+- tos.rtd is an in-process COM server (thinkorswim\\lib64\\RTDService.dll) registered with no
+  ThreadingModel, and COM creates such an object only in the process's main single-threaded
+  apartment: the first thread to enter one. Importing pythoncom puts the importing thread in
+  one, here the main thread, which runs Flask and never pumps messages, so the RTD thread's
+  Dispatch was handed to it and blocked forever (every log 9/11-12/15 stops at "[RTD] Thread
+  started"). So this module puts the main thread in the multithreaded apartment
+  (sys.coinit_flags = 0, before pythoncom is first imported), and the RTD thread's own
+  apartment becomes the main one.
+- Late-bound calls don't reach thinkorswim's methods ('NoneType' object is not callable); its
+  type library (RTDServerLib) gives them their DISPIDs.
+- ServerStart gets a Python IRTDUpdateEvent; quotes are polled with RefreshData every ~100 ms
+  (thinkorswim doesn't call UpdateNotify on it). Thread-safe _quotes, read via get_quote().
 
-Connection strategy (tried in order):
-  1. Dispatch + ConnectData directly (no ServerStart)  — simplest
-  2. Dispatch + ServerStart via ctypes minimal vtable  — if (1) fails
-  3. GetActiveObject                                   — if Excel/TOS setting primed it
-
-Option symbol format: .SPX260620C5400
+Option symbol format: .SPXW261216C6850
 """
 
+import atexit
+import sys
 import threading
 import time
 import winreg
-import ctypes
-import pythoncom
-import win32com.client
+
+if 'pythoncom' not in sys.modules:
+    sys.coinit_flags = 0        # the importing (main) thread joins the MTA: see above
+import pythoncom                # noqa: E402
+import win32com.client          # noqa: E402
+import win32com.server.util     # noqa: E402
+
+_TYPELIB = ('{BA792DC8-807E-43E3-B484-47465D82C4D1}', 0, 1, 0)   # thinkorswim's RTDServerLib
+_PROBE_TOPIC = 1               # topic ids are indexes into an array thinkorswim sizes 200,000
+STALE_SEC = 5.0                # a quote unchanged this long is left to Schwab's
+_MAX_TOPIC = 199_000           # (2,000,000,000 made it throw ArrayIndexOutOfBounds in a dialog)
 
 
-# ── Minimal IRTDUpdateEvent vtable via ctypes ─────────────────────────────────
-# ServerStart requires a real COM interface pointer — no way around it.
-# We build the smallest possible vtable: QI / AddRef / Release / UpdateNotify
-# HeartbeatInterval get/set.  All stubs; we poll via RefreshData instead.
+class _UpdateEvent:
+    """IRTDUpdateEvent for ServerStart (thinkorswim doesn't call it: quotes are polled)."""
+    _public_methods_ = ['UpdateNotify', 'Disconnect']
+    _public_attrs_ = ['HeartbeatInterval']
+    HeartbeatInterval = -1
 
-_WINFUNCTYPE = ctypes.WINFUNCTYPE
+    def UpdateNotify(self):
+        pass
 
-def _qi(this, riid, ppv):
-    ppv_ptr = ctypes.cast(ppv, ctypes.POINTER(ctypes.c_void_p))
-    ppv_ptr[0] = this
-    return 0   # S_OK
+    def Disconnect(self):
+        pass
 
-def _addref(this):   return 1
-def _release(this):  return 1
-def _update_notify(this): return 0   # S_OK
-def _hb_get(this, p):
-    ctypes.cast(p, ctypes.POINTER(ctypes.c_long))[0] = -1   # disable heartbeat
-    return 0
-def _hb_set(this, v): return 0
 
-_QI_FUNC       = _WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-_ULONG_FUNC    = _WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
-_HRESULT_FUNC  = _WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)
-_HB_GET_FUNC   = _WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)
-_HB_SET_FUNC   = _WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_long)
+def _value(v):
+    """ConnectData's answer through the type library is (value, new values?): the value."""
+    return v[0] if isinstance(v, tuple) and v else v
 
-class _RTDCallbackVtable(ctypes.Structure):
-    _fields_ = [
-        ('QueryInterface',    _QI_FUNC),
-        ('AddRef',            _ULONG_FUNC),
-        ('Release',           _ULONG_FUNC),
-        ('GetTypeInfoCount',  _HRESULT_FUNC),
-        ('GetTypeInfo',       _HRESULT_FUNC),
-        ('GetIDsOfNames',     _HRESULT_FUNC),
-        ('Invoke',            _HRESULT_FUNC),
-        ('UpdateNotify',      _HRESULT_FUNC),
-        ('HeartbeatInterval_get', _HB_GET_FUNC),
-        ('HeartbeatInterval_set', _HB_SET_FUNC),
-    ]
 
-def _noop(this): return 0
-
-_vtable = _RTDCallbackVtable(
-    _QI_FUNC(_qi),
-    _ULONG_FUNC(_addref),
-    _ULONG_FUNC(_release),
-    _HRESULT_FUNC(_noop),   # GetTypeInfoCount
-    _HRESULT_FUNC(_noop),   # GetTypeInfo
-    _HRESULT_FUNC(_noop),   # GetIDsOfNames
-    _HRESULT_FUNC(_noop),   # Invoke
-    _HRESULT_FUNC(_update_notify),
-    _HB_GET_FUNC(_hb_get),
-    _HB_SET_FUNC(_hb_set),
-)
-
-class _RTDCallbackStruct(ctypes.Structure):
-    _fields_ = [('lpVtbl', ctypes.POINTER(_RTDCallbackVtable))]
-
-_callback_struct = _RTDCallbackStruct(ctypes.pointer(_vtable))
-_callback_ptr    = ctypes.byref(_callback_struct)
+def _refresh_pairs(r) -> list:
+    """RefreshData's answer as [(topic id, value)]: a 2 x n array (ids, values), alone or
+    followed by the topic count, as pywin32 returns it."""
+    if isinstance(r, tuple) and len(r) == 2 and isinstance(r[1], int):
+        r = r[0]
+    if not r or len(r) != 2:
+        return []
+    return list(zip(r[0], r[1]))
 
 
 # ── Public quote store ────────────────────────────────────────────────────────
@@ -145,9 +120,14 @@ def is_available() -> bool:
 
 
 def is_enabled() -> bool:   return _enabled
-def get_quote(tos_symbol: str) -> tuple[float, float]:
+def get_quote(tos_symbol: str, now: float | None = None) -> tuple[float, float]:
+    """(bid, ask), or (0, 0) when thinkorswim hasn't changed it for STALE_SEC: the caller
+    falls back to Schwab's quote, so a closed or frozen thinkorswim can't hold the live GEX
+    on old prices (RefreshData only reports changes, so a quiet contract falls back too)."""
     with _quotes_lock:
         q = _quotes.get(tos_symbol, {})
+        if (now or time.time()) - q.get('t', 0.0) > STALE_SEC:
+            return 0.0, 0.0
         return q.get('bid', 0.0), q.get('ask', 0.0)
 
 def toggle() -> dict:
@@ -178,49 +158,35 @@ def start():
     _thread.start()
     print('[RTD] Thread started')
 
-def stop():
+def stop(wait: float = 0.0):
+    """Stop polling; with wait, let the thread disconnect from thinkorswim first (a process
+    that exits while the thread is inside ServerTerminate / CoUninitialize dies in the RTD
+    DLL with an R6025 'pure virtual function call' dialog, which also blocks the exit)."""
     global _running
     _running = False
+    if wait and _thread is not None and _thread.is_alive():
+        _thread.join(wait)
+
+
+atexit.register(stop, 5.0)
 
 
 # ── COM thread ────────────────────────────────────────────────────────────────
 
 def _try_connect():
-    """Try every known strategy to get an RTD handle. Returns COM object or None."""
-
-    # Strategy 1: Dispatch + ConnectData directly (no ServerStart)
+    """thinkorswim's RTD server, started, or None (logged). Runs on the RTD thread."""
     try:
-        rtd = win32com.client.Dispatch('tos.rtd')
-        # Probe with a simple symbol to see if data flows without ServerStart
-        test_val = rtd.ConnectData(99999, ['LAST', '$SPX'], True)
-        print(f'[RTD] Strategy 1 (Dispatch, no ServerStart) probe={test_val}')
-        # If we get here without exception, it works
-        rtd.DisconnectData(99999)
+        from win32com.client import gencache
+        lib = gencache.EnsureModule(*_TYPELIB)
+        raw = win32com.client.Dispatch('tos.rtd')
+        rtd = lib.IRtdServer(raw._oleobj_.QueryInterface(pythoncom.IID_IDispatch)) if lib else raw
+        rtd.ServerStart(win32com.server.util.wrap(_UpdateEvent()))
+        probe = _value(rtd.ConnectData(_PROBE_TOPIC, ['LAST', 'SPX'], True))   # kept: disconnecting it stalled the feed
+        print(f'[RTD] thinkorswim RTD started (SPX last {probe!r} on connect)')
         return rtd
     except Exception as e:
-        print(f'[RTD] Strategy 1 failed: {e}')
-
-    # Strategy 2: Dispatch + ServerStart via ctypes vtable callback
-    try:
-        rtd = win32com.client.Dispatch('tos.rtd')
-        # Pass our ctypes COM pointer as a raw integer — pywin32 accepts c_void_p via VARIANT
-        cb_addr = ctypes.addressof(_callback_struct)
-        result  = rtd.ServerStart(cb_addr)
-        print(f'[RTD] Strategy 2 (Dispatch + ctypes callback) ServerStart={result}')
-        if result == 1:
-            return rtd
-    except Exception as e:
-        print(f'[RTD] Strategy 2 failed: {e}')
-
-    # Strategy 3: GetActiveObject (Excel or TOS setting primed it)
-    try:
-        rtd = win32com.client.GetActiveObject('tos.rtd')
-        print('[RTD] Strategy 3 (GetActiveObject) succeeded')
-        return rtd
-    except Exception as e:
-        print(f'[RTD] Strategy 3 (GetActiveObject) failed: {e}')
-
-    return None
+        print(f'[RTD] connect failed: {e}')
+        return None
 
 
 def _rtd_thread_main():
@@ -235,17 +201,16 @@ def _rtd_thread_main():
             print('[RTD] Connected — starting quote polling')
         else:
             _connected = False
-            print('[RTD] All strategies failed — retrying in 15 s')
+            print('[RTD] not connected: retrying in 15 s')
             for _ in range(150):
                 if not _running: break
                 pythoncom.PumpWaitingMessages()
                 time.sleep(0.1)
 
     if rtd is None:
-        pythoncom.CoUninitialize()
         return
 
-    topic_id  = 1
+    topic_id  = _PROBE_TOPIC + 1
     topic_map: dict[int, tuple[str, str]] = {}
     subscribed: set[str] = set()
 
@@ -254,9 +219,12 @@ def _rtd_thread_main():
         for sym in symbols:
             if sym in subscribed:
                 continue
+            if topic_id + 2 > _MAX_TOPIC:
+                print('[RTD] topic ids used up: no more symbols this run')
+                return
             for field, fname in [('bid', 'BID'), ('ask', 'ASK')]:
                 try:
-                    val = rtd.ConnectData(topic_id, [fname, sym], True)
+                    val = _value(rtd.ConnectData(topic_id, [fname, sym], True))
                     topic_map[topic_id] = (sym, field)
                     topic_id += 1
                     if val is not None:
@@ -264,7 +232,8 @@ def _rtd_thread_main():
                             fval = float(val)
                             if fval > 0:
                                 with _quotes_lock:
-                                    _quotes.setdefault(sym, {})[field] = fval
+                                    q = _quotes.setdefault(sym, {})
+                                    q[field], q['t'] = fval, time.time()
                         except (TypeError, ValueError):
                             pass
                 except Exception as e:
@@ -285,21 +254,18 @@ def _rtd_thread_main():
             continue
 
         try:
-            topic_count = [0]
-            updates = rtd.RefreshData(topic_count)
-            if updates and len(updates) >= 2:
-                ids, values = updates[0], updates[1]
+            pairs = _refresh_pairs(rtd.RefreshData(0))
+            if pairs:
                 with _quotes_lock:
-                    for i in range(len(ids)):
-                        tid = ids[i]
-                        val = values[i]
+                    for tid, val in pairs:
                         if tid not in topic_map or val is None:
                             continue
                         sym, field = topic_map[tid]
                         try:
                             fval = float(val)
                             if fval > 0:
-                                _quotes.setdefault(sym, {})[field] = fval
+                                q = _quotes.setdefault(sym, {})
+                                q[field], q['t'] = fval, time.time()
                         except (TypeError, ValueError):
                             pass
                     global _quote_count
@@ -316,5 +282,6 @@ def _rtd_thread_main():
         rtd.ServerTerminate()
     except Exception:
         pass
-    pythoncom.CoUninitialize()
+    # no CoUninitialize: it unloads RTDService.dll while thinkorswim's own threads in it are
+    # still winding down, and the process dies in an R6025 'pure virtual function call' dialog
     print('[RTD] Thread stopped')
