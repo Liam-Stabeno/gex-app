@@ -36,6 +36,7 @@ def cal(tmp_path, monkeypatch):
     monkeypatch.setattr(kd, "_sides", {})
     monkeypatch.setattr(kd, "_ohlc", {})
     monkeypatch.setattr(kd, "_notes_saved", {"sig": None, "rows": []})
+    monkeypatch.setattr(kd, "_summary", {"sig": None, "out": None})
     return str(p)
 
 
@@ -98,6 +99,50 @@ def test_positioning_follows_one_expiry_session_by_session(cal, tmp_path):
     g = lambda iv: bs._bs_gamma(7700.0, 7700.0, T, kd.RISK_FREE, iv)
     assert s1["gex"][1] == round((g(0.15) * 100 - g(0.16) * 40) * 100 * 7700.0)
     assert kd.positioning("2026-11-20", str(tmp_path)) == {"strikes": [], "sessions": []}
+
+
+def test_positioning_reads_each_session_file_once(cal, tmp_path, monkeypatch):
+    """35 session files (more than the old 30-file cache, which a scan oldest to newest made
+    miss on every file): the second ask, and an ask for another expiry, read none again."""
+    exps = ["2026-10-30", "2026-11-20"]
+    days = [d for d in (date(2026, 9, 1) + __import__("datetime").timedelta(days=i) for i in range(60))
+            if d.weekday() < 5][:35]
+    for d in days:
+        snap = _snap(f"{d}T15:56:00-04:00", 7700.0, [[7700.0, 0, 0, 10, 0, 0, 15.0, 0, 0, 0, 0],
+                                                      [7700.0, 1, 1, 20, 0, 0, 16.0, 0, 0, 0, 0]], exps)
+        (tmp_path / f"gex_full_SPX_{d}.jsonl").write_text(json.dumps(snap) + "\n", encoding="utf-8")
+    monkeypatch.setattr(kd, "_today", lambda: "2026-09-01")
+    reads = []
+    real = kd._last_snapshot
+    monkeypatch.setattr(kd, "_last_snapshot", lambda path: reads.append(path) or real(path))
+    first = kd.positioning("2026-10-30", str(tmp_path))
+    assert len(first["sessions"]) == 35 and len(reads) == 35
+    assert kd.positioning("2026-10-30", str(tmp_path)) == first and len(reads) == 35, "all cached"
+    assert len(kd.positioning("2026-12-31", str(tmp_path))["sessions"]) == 0 and len(reads) == 35, \
+        "an expiry no file lists: known without reading"
+    assert len(kd.positioning("2026-11-20", str(tmp_path))["sessions"]) == 35 and len(reads) == 70, \
+        "a listed expiry not kept yet: each file read once more, then kept too"
+    kd.positioning("2026-11-20", str(tmp_path))
+    kd.positioning("2026-10-30", str(tmp_path))
+    assert len(reads) == 70
+
+
+def test_summary_is_kept_until_a_new_snapshot(cal, tmp_path, monkeypatch):
+    snap = _snap("2026-10-22T15:56:00-04:00", 7700.0, [[7700.0, 0, 0, 10, 0, 0, 15.0, 0, 0, 0, 0]], ["2026-10-30"])
+    f = tmp_path / "gex_full_SPX_2026-10-22.jsonl"
+    f.write_text(json.dumps(snap) + "\n", encoding="utf-8")
+    builds = []
+    real = kd._summary_now
+    monkeypatch.setattr(kd, "_summary_now", lambda *a: builds.append(a) or real(*a))
+    at = lambda h, m: datetime(2026, 10, 22, h, m, tzinfo=ET)
+    notes = str(tmp_path / "notes.jsonl")
+    s = kd.summary(2, at(14, 0), str(tmp_path), cal, notes_file=notes)
+    assert kd.summary(2, at(14, 5), str(tmp_path), cal, notes_file=notes) is s and len(builds) == 1
+    f.write_text(json.dumps(snap) + "\n" + json.dumps(snap) + "\n", encoding="utf-8")
+    kd.summary(2, at(14, 15), str(tmp_path), cal, notes_file=notes)
+    assert len(builds) == 2, "a new snapshot"
+    kd.summary(2, at(16, 5), str(tmp_path), cal, notes_file=notes)
+    assert len(builds) == 3, "the close passed"
 
 
 def test_summary(cal, tmp_path):

@@ -27,9 +27,11 @@ import delta_flow
 import flow_alerts
 import sse
 import background
+import key_dates
 import market_recorder
 import rolling_profile
 import routes
+import strike_flow
 import tos_rtd
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -189,6 +191,8 @@ if __name__ == '__main__':
     threading.Thread(target=market_recorder.full_chain_loop, daemon=True).start()  # every expiration, 15 min
     threading.Thread(target=background.option_history_loop, daemon=True).start()  # Schwab option/price history
     threading.Thread(target=background.live_history_loop, daemon=True).start()    # VIX1D through the session
+    threading.Thread(target=strike_flow.warm, daemon=True).start()                # the /flow page's first read
+    threading.Thread(target=key_dates.warm, daemon=True).start()                  # the GEX panel's red days, built once
 
     # Start WebSocket streamer
     _streamer = SchwabStreamer(

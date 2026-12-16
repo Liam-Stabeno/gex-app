@@ -14,7 +14,7 @@ import time
 from datetime import datetime
 from queue import Queue, Empty
 from zoneinfo import ZoneInfo
-from flask import request, jsonify, render_template, Response, stream_with_context
+from flask import g, request, jsonify, render_template, Response, stream_with_context
 
 import delta_flow
 import flow_alerts
@@ -36,8 +36,44 @@ def init(cache, candle_cache, cache_lock):
     _cache_lock   = cache_lock
 
 
+SLOW_REQUEST_SEC = 0.5
+
+
+def _thread_cpu(tid) -> float | None:
+    """A thread's kernel + user CPU seconds (Windows GetThreadTimes), None elsewhere."""
+    if os.name != 'nt' or not tid:
+        return None
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenThread(0x0800, False, tid)          # THREAD_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        ft = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetThreadTimes(h, *(ctypes.byref(x) for x in ft)):
+            return None
+        sec = lambda x: ((x.dwHighDateTime << 32) | x.dwLowDateTime) / 1e7
+        return round(sec(ft[2]) + sec(ft[3]), 3)
+    finally:
+        k32.CloseHandle(h)
+
+
 def register(app):
     """Attach all routes to the Flask app instance."""
+
+    @app.before_request
+    def _clock_in():
+        g.t0 = time.perf_counter()
+
+    @app.after_request
+    def _log_slow(resp):
+        """A request that held a server thread SLOW_REQUEST_SEC or more goes in the log: the
+        Python work behind it slows every other thread (the stream, the 2 s GEX pushes)."""
+        dt = time.perf_counter() - g.get('t0', time.perf_counter())
+        if dt >= SLOW_REQUEST_SEC and request.path != '/api/stream':
+            print(f'[slow request] {request.full_path.rstrip("?")} {dt:.2f} s')
+        return resp
 
     def _req_day():
         """?date=YYYY-MM-DD -> date, None when absent; raises ValueError when malformed."""
@@ -86,6 +122,33 @@ def register(app):
     def index():
         return render_template('dashboard.html')
 
+    @app.route('/flow')
+    def flow_page():
+        """Today's 0DTE flow by strike: bought vs sold, IV, price (strike_flow.py)."""
+        return render_template('flow.html')
+
+    @app.route('/api/strike_flow/<symbol>')
+    def api_strike_flow(symbol):
+        """0DTE contracts bought / sold by strike, IV and price by minute, for today or ?date=,
+        as of ?at=HH:MM (ET) or now. ?band= points either side of spot (default 80)."""
+        import strike_flow
+        if symbol.upper().replace('$', '') != 'SPX':
+            return jsonify({'error': 'SPX only'}), 404
+        try:
+            day = _req_day()
+        except ValueError:
+            return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
+        at = request.args.get('at')
+        try:
+            if at:
+                datetime.strptime(at, '%H:%M')
+        except ValueError:
+            return jsonify({'error': 'at must be HH:MM (ET)'}), 400
+        band = min(max(request.args.get('band', 80.0, type=float), 20.0), 300.0)
+        with _cache_lock:
+            spot = (_cache.get('$SPX') or {}).get('spot')
+        return jsonify(strike_flow.get(day, spot=spot, band=band, at=at))
+
     @app.route('/api/gex/<symbol>')
     def api_gex(symbol):
         key = f'${symbol}' if symbol == 'SPX' else f'/{symbol}' if symbol == 'ES' else symbol
@@ -104,6 +167,13 @@ def register(app):
         except ValueError:
             return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
         return jsonify(load_volume_split(symbol.upper().replace('/', ''), day=day))
+
+    @app.route('/api/reauth', methods=['POST'])
+    def api_reauth():
+        """The Schwab login buttons (the dashboard's login banner, the desktop control panel):
+        open the login window, as reauth.bat does."""
+        from gex import request_reauth
+        return jsonify({'opened': request_reauth(manual=True)})
 
     @app.route('/api/gex_heatmap/<symbol>')
     def api_gex_heatmap(symbol):
@@ -369,6 +439,16 @@ def register(app):
     @app.route('/api/delta_flow/0dte')
     def api_delta_flow_0dte():
         return jsonify(delta_flow.get_series_0dte())
+
+    @app.route('/api/threads')
+    def api_threads():
+        """CPU seconds used so far by the whole server and by each of its threads (named after
+        their loops), for a sampler: the difference between two reads is each one's load."""
+        import threading
+        tm = os.times()
+        return jsonify({'t': time.time(), 'process_cpu': round(tm.user + tm.system, 3),
+                        'threads': [{'name': t.name, 'id': t.native_id, 'cpu': _thread_cpu(t.native_id)}
+                                    for t in threading.enumerate()]})
 
     @app.route('/api/stream')
     def api_stream():

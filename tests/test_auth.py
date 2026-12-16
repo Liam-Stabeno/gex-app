@@ -208,3 +208,16 @@ def test_history_request_retries_after_401(monkeypatch):
     monkeypatch.setattr(oh, "get_access_token", lambda force=False: forced.append(force) or "t")
     assert oh.fetch_bars("X", 0, 1) == [{"datetime": 1}]
     assert True in forced                                            # a fresh token was fetched
+
+
+def test_a_login_button_opens_the_window_any_time(monkeypatch):
+    import subprocess
+    opened = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: opened.append((cmd, kw)))
+    monkeypatch.setenv("GEX_NO_AUTO_REAUTH", "1")              # only the automatic ones
+    monkeypatch.setattr(gex, "_reauth_opened_at", time.time() - 60)   # an automatic one a minute ago
+    assert gex.request_reauth(manual=True) is True
+    assert opened[0][0][1].endswith("auth.py") and len(opened[0][0]) == 2   # as reauth.bat runs it: no flag
+    assert gex.request_reauth(manual=True) is False                         # a double click: one window
+    monkeypatch.setattr(gex, "_reauth_opened_at", time.time() - gex.MANUAL_REAUTH_GAP_SEC - 1)
+    assert gex.request_reauth(manual=True) is True and len(opened) == 2

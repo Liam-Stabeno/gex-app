@@ -38,7 +38,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EVENTS_CSV = os.path.join(ROOT, 'reference', 'market_events.csv')
 DATA_DIR = os.path.join(ROOT, 'data')
 RISK_FREE = 0.05            # background._RISK_FREE
-SNAP_CACHE_MAX = 30         # parsed full-chain snapshots kept (one per session file)
+KEEP_AHEAD_DAYS = 45        # a session file read keeps the red-day expirations this far ahead (the notes' horizon)
+CHAIN_DAYS = 31             # the minute chain files reach 30 days out (gex.fetch_option_chain), +1 for the date line
+SIDES_CACHE_MAX = 400       # chain files' trade sides kept: more than the sessions any note looks back on
 NOTES_FILE = os.path.join(DATA_DIR, 'key_date_notes_SPX.jsonl')
 TAG_CATEGORY = {'FOMC': 'fomc', 'CPI': 'cpi', 'JOBS REPORT': 'jobs', 'MONTHLY OPEX': 'opex',
                 'QUARTERLY OPEX': 'opex', 'MONTH END': 'period_end', 'QUARTER END': 'period_end',
@@ -47,10 +49,11 @@ TAG_CATEGORY = {'FOMC': 'fomc', 'CPI': 'cpi', 'JOBS REPORT': 'jobs', 'MONTHLY OP
 _lock = threading.Lock()
 _notes_lock = threading.Lock()  # one request at a time reads, merges and replaces the notes file
 _events = {'sig': None, 'red': {}, 'holidays': set()}
-_snaps: dict = {}           # file path -> ((size, mtime), table)
+_snaps: dict = {}           # session file -> ((size, mtime), what positioning needs of its last snapshot: _file_part)
 _sides: dict = {}           # chain file -> ((size, mtime), {(expiry, strike, 'c'|'p'): [bought, sold, between]})
 _ohlc: dict = {}            # finished session -> SPX open / high / low / close
 _notes_saved = {'sig': None, 'rows': []}
+_summary = {'sig': None, 'out': None}
 
 
 def _tag(row: dict) -> str | None:
@@ -206,21 +209,55 @@ def expiry_stats(cells: dict, spot: float) -> dict:
             'top_oi': sorted(near, key=lambda k: -(cells[k][0] + cells[k][1]))[:3]}
 
 
-def _file_table(path: str) -> dict | None:
+def _today() -> str:
+    return datetime.now(ET).date().isoformat()
+
+
+def _wanted(today: str, path: str = EVENTS_CSV) -> set:
+    """The expirations a session file read keeps: red days from today through KEEP_AHEAD_DAYS."""
+    until = (date.fromisoformat(today) + timedelta(days=KEEP_AHEAD_DAYS)).isoformat()
+    return {d for d in red_days(path) if today <= d <= until}
+
+
+def _file_part(path: str, exp_day: str) -> dict | None:
+    """What positioning needs of one expiration in a session file's last snapshot:
+    {'ts', 'spot', 'atm', 'walls_30d', 'walls_week', 'cells', 'stats'} (stats: its
+    expiry_stats), or None when the snapshot doesn't list it.
+
+    Reaching a finished day's last line means decompressing its whole archive, so a read
+    keeps every red-day expiration of the next KEEP_AHEAD_DAYS plus exp_day, magnets worked
+    out once, and every session file stays cached. (A 30-file cache scanned oldest to newest
+    missed on every file once there were 31: every request re-read them all, ~15 s.)"""
     path = archived(path)
     st = os.stat(path)
     sig = (st.st_size, st.st_mtime)
+    today = _today()
     with _lock:
         hit = _snaps.get(path)
-        if hit and hit[0] == sig:
-            return hit[1]
-    snap = _last_snapshot(path)
-    table = _table(snap) if snap else None
-    with _lock:
-        _snaps[path] = (sig, table)
-        while len(_snaps) > SNAP_CACHE_MAX:
-            _snaps.pop(next(iter(_snaps)))
-    return table
+    fresh = hit and hit[0] == sig
+    if not (fresh and (exp_day in hit[1]['exp'] or exp_day not in hit[1]['listed'])):
+        snap = _last_snapshot(path)
+        table = _table(snap) if snap else None
+        entry = {'listed': frozenset(), 'exp': {}}
+        if table:
+            keep = _wanted(today) | {exp_day} | (set(hit[1]['exp']) if fresh else set())
+            entry = {k: table[k] for k in ('ts', 'spot', 'atm', 'walls_30d', 'walls_week')}
+            entry['listed'] = frozenset(table['exp'])
+            entry['exp'] = {e: (table['exp'][e], expiry_stats(table['exp'][e], table['spot']))
+                            for e in keep if e in table['exp'] and (e >= today or e == exp_day)}
+        hit = (sig, entry)
+        with _lock:
+            _snaps[path] = hit
+    entry = hit[1]
+    part = entry['exp'].get(exp_day)
+    if any(e < today and e != exp_day for e in entry['exp']):     # expired: never asked for again
+        with _lock:
+            entry['exp'] = {e: v for e, v in entry['exp'].items() if e >= today or e == exp_day}
+    if part is None:
+        return None
+    cells, stats = part
+    return {'ts': entry['ts'], 'spot': entry['spot'], 'atm': entry['atm'].get(exp_day) or {},
+            'walls_30d': entry['walls_30d'], 'walls_week': entry['walls_week'], 'cells': cells, 'stats': stats}
 
 
 def session_files(data_dir: str = DATA_DIR, sym: str = 'SPX') -> list:
@@ -239,18 +276,18 @@ def positioning(exp_day: str, data_dir: str = DATA_DIR, band: float = 150.0) -> 
     for day, path in session_files(data_dir):
         if day > exp_day:
             break
-        t = _file_table(path)
-        if t and exp_day in t['exp']:
+        t = _file_part(path, exp_day)
+        if t:
             sessions.append((day, t))
     if not sessions:
         return {'strikes': [], 'sessions': []}
     spot = sessions[-1][1]['spot']
-    strikes = sorted({k for _, t in sessions for k in t['exp'][exp_day] if abs(k - spot) <= band})
+    strikes = sorted({k for _, t in sessions for k in t['cells'] if abs(k - spot) <= band})
     out = []
     for day, t in sessions:
-        cells = t['exp'][exp_day]
+        cells = t['cells']
         none = [0, 0, 0.0]
-        atm = t.get('atm', {}).get(exp_day) or {}
+        atm = t['atm']
         out.append({'day': day, 'ts': t['ts'], 'spot': t['spot'],
                     'call_oi': [cells.get(k, none)[0] for k in strikes],
                     'put_oi': [cells.get(k, none)[1] for k in strikes],
@@ -259,7 +296,7 @@ def positioning(exp_day: str, data_dir: str = DATA_DIR, band: float = 150.0) -> 
                     'total_oi': sum(c[0] + c[1] for c in cells.values()),
                     'straddle': atm.get('straddle'), 'atm_iv': atm.get('iv'), 'atm_strike': atm.get('strike'),
                     'walls_30d': t.get('walls_30d', []), 'walls_week': t.get('walls_week', []),
-                    **expiry_stats(cells, t['spot'])})
+                    **t['stats']})
     return {'strikes': strikes, 'sessions': out}
 
 
@@ -277,8 +314,9 @@ def trade_sides(day: str, data_dir: str = DATA_DIR, expiries=None) -> dict:
     sig = (st.st_size, st.st_mtime)
     key = (path, frozenset(expiries) if expiries else None)
     with _lock:
-        hit = _sides.get(key)
+        hit = _sides.pop(key, None)
         if hit and hit[0] == sig:
+            _sides[key] = hit                   # most recently used last
             return hit[1]
     seq = {}
     with open_text(path) as fh:
@@ -316,7 +354,7 @@ def trade_sides(day: str, data_dir: str = DATA_DIR, expiries=None) -> dict:
             out[k] = [b, sl, m]
     with _lock:
         _sides[key] = (sig, out)
-        while len(_sides) > 40:
+        while len(_sides) > SIDES_CACHE_MAX:
             _sides.pop(next(iter(_sides)))
     return out
 
@@ -470,7 +508,9 @@ def build_notes(exp: str, tags: list, pos: dict, now: datetime | None = None, da
                                                  f" (ATM straddle ${sd:.2f}{ivtxt})"})
         if p:
             # open interest reported this morning is the previous session's trading: who traded then
-            sides = trade_sides(p['day'], data_dir, reds)
+            # (that day's chain file reaches CHAIN_DAYS out: no use reading it for a later expiration)
+            reach = (date.fromisoformat(p['day']) + timedelta(days=CHAIN_DAYS)).isoformat()
+            sides = trade_sides(p['day'], data_dir, reds) if exp <= reach else {}
             def who(k, sd_):
                 v = sides.get((exp, k, sd_.lower()))
                 if not v:
@@ -606,8 +646,40 @@ def save_red_day_notes(now: datetime, data_dir: str = DATA_DIR, path: str = EVEN
 def summary(n: int = 2, now: datetime | None = None, data_dir: str = DATA_DIR,
             path: str = EVENTS_CSV, ahead_days: int = 130, notes_file: str | None = None) -> dict:
     """Red days for the next ~4 months; positioning and notes for the next n of them; the
-    scorecard of every saved note."""
+    scorecard of every saved note. Kept until a new full-chain snapshot lands (every 15 min
+    in a session), the date or the close passes, or the calendar changes: the GEX panels
+    ask every 5 minutes."""
     now = now or datetime.now(ET)
+    files = session_files(data_dir)
+    st = os.stat(files[-1][1]) if files else None
+    try:
+        ev = os.stat(path).st_mtime
+    except OSError:
+        ev = None
+    sig = (n, data_dir, path, ahead_days, notes_file, now.date(), now.time() >= dtime(16, 0),
+           files[-1][1] if files else None, (st.st_size, st.st_mtime) if st else None, ev)
+    with _lock:
+        if _summary['sig'] == sig:
+            return _summary['out']
+    out = _summary_now(n, now, data_dir, path, ahead_days, notes_file)
+    with _lock:
+        _summary.update(sig=sig, out=out)
+    return out
+
+
+def warm(delay: float = 90.0):
+    """Build the summary once after startup, off the request path: the first build reads
+    every session file (half a minute or more)."""
+    import time
+    time.sleep(delay)
+    try:
+        summary(n=2)
+    except Exception as e:
+        print(f'[key_dates] warm-up failed: {e}')
+
+
+def _summary_now(n: int, now: datetime, data_dir: str, path: str, ahead_days: int,
+                 notes_file: str | None) -> dict:
     today = now.date().isoformat()
     until = (now.date() + timedelta(days=ahead_days)).isoformat()
     red = {d: t for d, t in red_days(path).items() if today <= d <= until}

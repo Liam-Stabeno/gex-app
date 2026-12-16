@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GEX · 0DTE flow</title>
+<style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; }
+    body { background: #0a0a0f; color: #e0e0e0; font-family: 'Courier New', monospace; font-size: 12px;
+           display: flex; flex-direction: column; padding: 6px; gap: 6px; overflow: hidden; }
+    .bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .bar h1 { color: #00d4ff; font-size: 13px; letter-spacing: 3px; margin-right: 6px; }
+    .btn { background: #12121a; border: 1px solid #2a2a3a; color: #9aa; font: inherit; font-size: 11px;
+           padding: 2px 8px; cursor: pointer; letter-spacing: 1px; }
+    .btn.active { border-color: #00d4ff; color: #00d4ff; }
+    select.btn { padding: 1px 4px; }
+    .stats { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; }
+    .stats b { color: #fff; font-weight: bold; }
+    .stats .lab { color: #778; }
+    .g { color: #00c97a; } .r { color: #ff3c50; } .o { color: #ffa040; } .w { color: #fff; } .dim { color: #556; }
+    #status { margin-left: auto; color: #556; font-size: 11px; }
+    #dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #333; margin-right: 5px; }
+    .panel { background: #0f0f16; border: 1px solid #1c1c28; position: relative; min-height: 0; display: flex; flex-direction: column; }
+    .phead { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 14px; padding: 3px 8px 0;
+             font-size: 11px; color: #778; letter-spacing: 1px; }
+    .phead .legend span { margin-left: 10px; }
+    #strip { flex: 1.15; }
+    .lower { flex: 1; display: flex; gap: 6px; min-height: 0; }
+    .lower .panel { flex: 1; }
+    canvas { display: block; width: 100%; flex: 1 1 0; min-height: 0; height: 0; }
+    #tip { position: fixed; pointer-events: none; background: #14141e; border: 1px solid #2f2f44; padding: 6px 8px;
+           font-size: 11px; line-height: 1.45; display: none; z-index: 5; white-space: pre; }
+    #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #667;
+           font-size: 13px; text-align: center; padding: 20px; pointer-events: none; }
+    .help { color: #556; font-size: 11px; }
+</style>
+</head>
+<body>
+<div class="bar">
+    <h1>0DTE FLOW · SPX</h1>
+    <select class="btn" id="day" title="Replay a past session"><option value="">LIVE</option></select>
+    <span id="scrub" title="Drag to see the flow as it stood at any minute of the session"><input type="range" id="at" min="0" max="0" step="60" style="width:220px;vertical-align:middle"> <b id="at-lab" class="w"></b> <button class="btn" id="go-live" style="display:none">&#9654; LIVE</button></span>
+    <button class="btn" id="pin-top" style="display:none" title="Keep this window above every other window">&#128204; KEEP ON TOP</button>
+    <span class="help" title="Every 0DTE trade is classed against the quote standing just before it: at or through the ask = bought, at or through the bid = sold, inside = whichever side of the mid it printed, at the mid = up or down from the last trade. Prints far outside the quote (legs of spreads) are left out. Bought / sold is the customer's side. Same rule as the Δ FLOW panel.">bought / sold = customer's side, from each trade vs the quote ⓘ</span>
+    <span id="status"><span id="dot"></span><span id="asof">loading…</span></span>
+</div>
+<div class="bar stats" id="stats"></div>
+<div class="panel" id="strip"><div class="phead"><span>CALLS ↑ · PUTS ↓ &nbsp;<span class="g">bought</span> / <span class="r">sold</span> · % = share sold</span><span>blue = volume today · outer row = <span id="rec-lab">last 5 min</span></span></div><canvas id="c-strip"></canvas><div id="msg"></div></div>
+<div class="lower">
+    <div class="panel"><div class="phead"><span>THROUGH THE DAY (ET)</span>
+        <span class="legend"><span class="w">— SPX</span><span class="g">— calls sold %</span><span class="r">— puts sold %</span><span class="o">— ATM IV</span></span></div><canvas id="c-time"></canvas></div>
+    <div class="panel"><div class="phead"><span>VOLUME BY STRIKE · IV SKEW</span>
+        <span class="legend"><span class="g">▮ calls</span><span class="r">▮ puts</span><span class="w">— IV</span></span></div><canvas id="c-vol"></canvas></div>
+</div>
+<div id="tip"></div>
+<script>
+const GREEN = '#00c97a', RED = '#ff3c50', BLUE = '#00d4ff', ORANGE = '#ffa040', GRID = '#1a1a26', AXIS = '#667';
+const POLL_MS = 3000;
+const PANEL = 'flow';     // what GEXDash.exe's self-test reads from each window
+let data = null, replay = '', hover = null, atMin = null;    // atMin: a minute picked on the slider (epoch s), null = the latest
+const $ = id => document.getElementById(id);
+
+// GEX unit: the dashboard's choice (per 1 point or per 1% move), shared through localStorage
+let gexUnit = 'point';
+try { if (localStorage.getItem('gexUnit') === 'pct') gexUnit = 'pct'; } catch (_) {}
+
+const fmtK = v => v == null ? '-' : Math.abs(v) >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : Math.abs(v) >= 1e3 ? (v / 1e3).toFixed(Math.abs(v) >= 1e4 ? 0 : 1) + 'K' : Math.round(v).toString();
+const fmtB = v => v == null ? '-' : (v < 0 ? '-' : '+') + (Math.abs(v) >= 1e9 ? (Math.abs(v) / 1e9).toFixed(2) + 'B' : (Math.abs(v) / 1e6).toFixed(0) + 'M');
+const etTime = t => new Date(t * 1000).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' });
+const etHHMM = t => new Date(t * 1000).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false });
+
+function wirePin() {
+    const api = window.pywebview && window.pywebview.api, b = $('pin-top');
+    if (!api || !api.toggle_on_top || b._wired) return;
+    b._wired = true;
+    const show = on => { b.classList.toggle('active', !!on); b.innerHTML = on ? '&#128204; ON TOP' : '&#128204; KEEP ON TOP'; };
+    b.style.display = '';
+    api.on_top().then(show);
+    b.onclick = () => api.toggle_on_top().then(show);
+}
+window.addEventListener('pywebviewready', wirePin);
+wirePin();
+
+function canvasCtx(id) {
+    const c = $(id), r = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    if (c.width !== Math.round(r.width * dpr) || c.height !== Math.round(r.height * dpr)) {
+        c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr);
+    }
+    const x = c.getContext('2d');
+    x.setTransform(dpr, 0, 0, dpr, 0, 0);
+    x.clearRect(0, 0, r.width, r.height);
+    x.font = '11px Courier New';
+    return { x, w: r.width, h: r.height };
+}
+
+// ── header numbers ──────────────────────────────────────────────────────────────
+function renderStats() {
+    const h = data.header, s = data.spot;
+    const g = h.gamma_1pct == null ? null : gexUnit === 'pct' ? h.gamma_1pct : h.gamma_1pct / (s * 0.01);
+    const cell = (lab, val, cls = 'w', tip = '') => `<span title="${tip}"><span class="lab">${lab}</span> <b class="${cls}">${val}</b></span>`;
+    $('stats').innerHTML = [
+        cell('Price', s ? s.toFixed(2) : '-'),
+        cell('ATM IV', h.atm_iv ? (h.atm_iv * 100).toFixed(1) + '%' : '-', 'o', 'implied vol of the 0DTE strike nearest the price, from its option prices (the latest minute)'),
+        cell('calls sold', h.calls_sold_pct == null ? '-' : h.calls_sold_pct + '%', 'g', `${fmtK(h.calls_sold)} sold, ${fmtK(h.calls_bought)} bought today (0DTE contracts)`),
+        cell('puts sold', h.puts_sold_pct == null ? '-' : h.puts_sold_pct + '%', 'r', `${fmtK(h.puts_sold)} sold, ${fmtK(h.puts_bought)} bought today (0DTE contracts)`),
+        cell(gexUnit === 'pct' ? 'Gamma per 1%' : 'Gamma per pt', fmtB(g), g < 0 ? 'r' : 'g', 'net 0DTE GEX from open interest (dealers long calls, short puts), as on the 0DTE GEX chart. The unit follows the dashboard’s 1 POINT / 1% MOVE switch.'),
+        cell('EM top', h.em_top ? h.em_top.toFixed(2) : '-', 'w', 'price + the ATM 0DTE straddle (call + put mid): the move the options price in to the close'),
+        cell('EM bot', h.em_bot ? h.em_bot.toFixed(2) : '-', 'w', 'price − the ATM 0DTE straddle'),
+        cell('straddle', h.straddle ? '±' + h.straddle.toFixed(1) : '-', 'dim'),
+    ].join('');
+}
+
+// ── top: one column per strike ──────────────────────────────────────────────────
+let stripCols = [];
+function renderStrip() {
+    const { x, w, h } = canvasCtx('c-strip');
+    const rows = data.strikes;
+    stripCols = [];
+    if (!rows.length) return;
+    const top = 4, bottom = h - 4, mid = (top + bottom) / 2, lab = 14, box = 15, gap = 2;
+    const n = rows.length, cw = w / n;
+    const maxVol = Math.max(1, ...rows.flatMap(r => [r.call.volume || 0, r.put.volume || 0]));
+    const maxRec = Math.max(1, ...rows.flatMap(r => [r.call.recent_bought + r.call.recent_sold, r.put.recent_bought + r.put.recent_sold]));
+    const atm = rows.reduce((a, r) => Math.abs(r.strike - data.spot) < Math.abs(a.strike - data.spot) ? r : a, rows[0]);
+    x.textAlign = 'center'; x.textBaseline = 'middle';
+    x.font = (cw < 34 ? '9px' : '11px') + ' Courier New';
+    const kStep = n > 1 ? (rows[n - 1].strike - rows[0].strike) / (n - 1) : 5;
+    const every = Math.max(1, Math.ceil((x.measureText('7250').width + 6) / cw));
+    const fits = (s, room) => x.measureText(s).width <= room - 2;
+    rows.forEach((r, i) => {
+        const x0 = i * cw, cx = x0 + cw / 2, inner = Math.max(2, cw - 3);
+        stripCols.push({ x0, x1: x0 + cw, r });
+        if (hover && hover.strike === r.strike) { x.fillStyle = '#1a1a28'; x.fillRect(x0, top, cw, bottom - top); }
+        // strike label across the middle
+        x.fillStyle = r === atm ? BLUE : '#aab';
+        x.font = (cw < 34 ? '9px' : '11px') + ' Courier New';
+        if (r === atm || Math.round(r.strike / kStep) % every === 0) x.fillText(String(Math.round(r.strike)), cx, mid);
+        const side = (o, up) => {
+            // up = calls: boxes at the top, the bar grows toward the strike label; puts mirrored
+            const recY = up ? top : bottom - box, volY = up ? top + box + gap : bottom - 2 * box - gap;
+            const barTop = up ? volY + box + gap : mid + lab / 2 + gap, barBot = up ? mid - lab / 2 - gap : volY - gap;
+            // last N minutes: net side by colour, size by shade
+            const rt = o.recent_bought + o.recent_sold;
+            if (rt > 0) {
+                const a = 0.18 + 0.7 * Math.min(1, rt / maxRec);
+                x.fillStyle = o.recent_bought >= o.recent_sold ? `rgba(0,201,122,${a})` : `rgba(255,60,80,${a})`;
+                x.fillRect(x0 + 1.5, recY, inner, box);
+                if (fits(fmtK(rt), inner)) { x.fillStyle = '#fff'; x.fillText(fmtK(rt), cx, recY + box / 2 + 0.5); }
+            }
+            // today's volume: blue, brighter with size
+            if (o.volume) {
+                const a = 0.15 + 0.75 * Math.min(1, o.volume / maxVol);
+                x.fillStyle = `rgba(0,140,255,${a})`;
+                x.fillRect(x0 + 1.5, volY, inner, box);
+                if (fits(fmtK(o.volume), inner)) { x.fillStyle = '#fff'; x.fillText(fmtK(o.volume), cx, volY + box / 2 + 0.5); }
+            }
+            // bought vs sold: green next to the strike, red away from it
+            const tot = o.bought + o.sold;
+            const H = barBot - barTop;
+            if (tot > 0 && H > 4) {
+                const sh = H * o.sold / tot;
+                x.fillStyle = 'rgba(255,60,80,0.85)';
+                x.fillRect(x0 + 1.5, up ? barTop : barBot - sh, inner, sh);
+                x.fillStyle = 'rgba(0,201,122,0.85)';
+                x.fillRect(x0 + 1.5, up ? barTop + sh : barTop, inner, H - sh);
+                if (fits('100%', inner)) {
+                    x.fillStyle = '#fff';
+                    x.fillText(Math.round(o.sold_pct) + '%', cx, up ? barTop + 9 : barBot - 9);
+                }
+            } else {
+                x.fillStyle = '#16161f'; x.fillRect(x0 + 1.5, barTop, inner, Math.max(0, H));
+            }
+        };
+        x.font = (cw < 34 ? '9px' : '10px') + ' Courier New';
+        side(r.call, true);
+        side(r.put, false);
+        if (r === atm) { x.strokeStyle = BLUE; x.lineWidth = 1; x.strokeRect(x0 + 0.5, top - 2, cw - 1, bottom - top + 2); }
+    });
+    // price between the strikes
+    const k0 = rows[0].strike, step = rows.length > 1 ? (rows[rows.length - 1].strike - k0) / (rows.length - 1) : 5;
+    const sx = ((data.spot - k0) / step + 0.5) * cw;
+    if (sx > 0 && sx < w) {
+        x.strokeStyle = BLUE; x.setLineDash([3, 3]); x.beginPath(); x.moveTo(sx, top); x.lineTo(sx, bottom); x.stroke(); x.setLineDash([]);
+    }
+}
+
+// ── lower left: price, sold %, ATM IV through the day ─────────────────────────
+let timeMap = null;
+function renderTime() {
+    const { x, w, h } = canvasCtx('c-time');
+    const s = data.series.filter(p => p.time);
+    timeMap = null;
+    if (s.length < 2) return;
+    const L = 40, R = 58, T = 16, B = 18, pw = w - L - R, ph = h - T - B;
+    const t0 = Math.min(...s.map(p => p.time)), t1 = Math.max(...s.map(p => p.time));
+    const pct = s.flatMap(p => [p.call_sold_pct, p.put_sold_pct, p.atm_iv == null ? null : p.atm_iv * 100]).filter(v => v != null);
+    const px = s.map(p => p.spot).filter(v => v != null);
+    if (!pct.length || !px.length) return;
+    let lo = Math.min(...pct), hi = Math.max(...pct); const padL = Math.max(2, (hi - lo) * 0.08); lo -= padL; hi += padL;
+    let plo = Math.min(...px), phi = Math.max(...px); const padP = Math.max(2, (phi - plo) * 0.08); plo -= padP; phi += padP;
+    const X = t => L + (t - t0) / Math.max(1, t1 - t0) * pw;
+    const YL = v => T + (hi - v) / (hi - lo) * ph, YR = v => T + (phi - v) / (phi - plo) * ph;
+    timeMap = { L, R, T, B, w, h, t0, t1, X, s };
+    x.strokeStyle = GRID; x.lineWidth = 1; x.fillStyle = AXIS;
+    x.textBaseline = 'middle';
+    for (let i = 0; i <= 4; i++) {
+        const y = T + ph * i / 4;
+        x.beginPath(); x.moveTo(L, y); x.lineTo(L + pw, y); x.stroke();
+        x.textAlign = 'right'; x.fillText((hi - (hi - lo) * i / 4).toFixed(0), L - 4, y);
+        x.textAlign = 'left'; x.fillText((phi - (phi - plo) * i / 4).toFixed(0), L + pw + 4, y);
+    }
+    x.textAlign = 'center'; x.textBaseline = 'top';
+    const fit = Math.max(1, Math.floor(pw / (x.measureText('12:00 PM').width + 14)));
+    const step = [1800, 3600, 7200, 10800].find(st => (t1 - t0) / st <= fit) || 14400;
+    for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) x.fillText(etTime(t), X(t), T + ph + 4);
+    const line = (get, Y, color, width = 1.4) => {
+        x.strokeStyle = color; x.lineWidth = width; x.beginPath();
+        let on = false;
+        for (const p of s) { const v = get(p); if (v == null) { on = false; continue; } const xx = X(p.time), yy = Y(v); on ? x.lineTo(xx, yy) : x.moveTo(xx, yy); on = true; }
+        x.stroke();
+    };
+    line(p => p.atm_iv == null ? null : p.atm_iv * 100, YL, ORANGE);
+    line(p => p.call_sold_pct, YL, GREEN);
+    line(p => p.put_sold_pct, YL, RED);
+    line(p => p.spot, YR, '#fff', 1.6);
+    x.fillStyle = AXIS; x.textAlign = 'left'; x.textBaseline = 'top';
+    x.fillText('%', 4, 2); x.textAlign = 'right'; x.fillText('SPX', w - 4, 2);
+    if (hover && hover.time) {
+        const xx = X(hover.time);
+        x.strokeStyle = '#445'; x.beginPath(); x.moveTo(xx, T); x.lineTo(xx, T + ph); x.stroke();
+    }
+}
+
+// ── lower right: today's volume by strike, IV skew ─────────────────────────────
+let volCols = [];
+function renderVol() {
+    const { x, w, h } = canvasCtx('c-vol');
+    const rows = data.strikes;
+    volCols = [];
+    if (!rows.length) return;
+    const L = 46, R = 46, T = 8, B = 18, pw = w - L - R, ph = h - T - B, base = T + ph / 2;
+    const maxV = Math.max(1, ...rows.flatMap(r => [r.call.volume || 0, r.put.volume || 0]));
+    const n = rows.length, cw = pw / n;
+    const skew = new Map(data.skew.map(p => [p.strike, p.iv]));
+    const ivs = rows.map(r => skew.get(r.strike)).filter(v => v != null);
+    x.strokeStyle = GRID; x.beginPath(); x.moveTo(L, base); x.lineTo(L + pw, base); x.stroke();
+    x.fillStyle = AXIS; x.textBaseline = 'middle'; x.textAlign = 'right';
+    x.fillText(fmtK(maxV), L - 4, T + 4); x.fillText('0', L - 4, base); x.fillText(fmtK(maxV), L - 4, T + ph - 4);
+    rows.forEach((r, i) => {
+        const x0 = L + i * cw, bw = Math.max(1, cw - 2);
+        volCols.push({ x0, x1: x0 + cw, r });
+        const cv = (r.call.volume || 0) / maxV * (ph / 2 - 2), pv = (r.put.volume || 0) / maxV * (ph / 2 - 2);
+        x.fillStyle = hover && hover.strike === r.strike ? '#3df0a5' : 'rgba(0,201,122,0.8)';
+        x.fillRect(x0 + 1, base - cv, bw, cv);
+        x.fillStyle = hover && hover.strike === r.strike ? '#ff7080' : 'rgba(255,60,80,0.8)';
+        x.fillRect(x0 + 1, base, bw, pv);
+    });
+    x.textAlign = 'center'; x.textBaseline = 'top'; x.fillStyle = AXIS;
+    const kStep = n > 1 ? (rows[n - 1].strike - rows[0].strike) / (n - 1) : 5;
+    const every = Math.max(1, Math.ceil((x.measureText('7250').width + 10) / cw));
+    rows.forEach((r, i) => { if (Math.round(r.strike / kStep) % every === 0) x.fillText(String(Math.round(r.strike)), L + i * cw + cw / 2, T + ph + 4); });
+    if (ivs.length > 1) {
+        let lo = Math.min(...ivs), hi = Math.max(...ivs); const pad = Math.max(0.005, (hi - lo) * 0.1); lo -= pad; hi += pad;
+        const Y = v => T + (hi - v) / (hi - lo) * ph;
+        x.strokeStyle = '#fff'; x.lineWidth = 1.5; x.beginPath();
+        let on = false;
+        rows.forEach((r, i) => { const v = skew.get(r.strike); if (v == null) { on = false; return; } const xx = L + i * cw + cw / 2; on ? x.lineTo(xx, Y(v)) : x.moveTo(xx, Y(v)); on = true; });
+        x.stroke();
+        x.fillStyle = AXIS; x.textAlign = 'left'; x.textBaseline = 'middle';
+        for (let i = 0; i <= 4; i++) { const v = hi - (hi - lo) * i / 4; x.fillText((v * 100).toFixed(1) + '%', L + pw + 4, T + ph * i / 4); }
+    }
+    const k0 = rows[0].strike, step = n > 1 ? (rows[n - 1].strike - k0) / (n - 1) : 5;
+    const sx = L + ((data.spot - k0) / step + 0.5) * cw;
+    if (sx > L && sx < L + pw) { x.strokeStyle = BLUE; x.setLineDash([3, 3]); x.beginPath(); x.moveTo(sx, T); x.lineTo(sx, T + ph); x.stroke(); x.setLineDash([]); }
+}
+
+function renderAll() {
+    if (!data) return;
+    renderStats(); renderStrip(); renderTime(); renderVol();
+    $('rec-lab').textContent = `last ${data.recent_min} min`;
+}
+
+// ── hover: one strike's numbers, or one minute's ───────────────────────────────
+function strikeTip(r) {
+    const line = (name, o) => `${name}  vol ${fmtK(o.volume)}  bought ${fmtK(o.bought)}  sold ${fmtK(o.sold)}` +
+        `${o.sold_pct == null ? '' : '  (' + o.sold_pct + '% sold)'}\n        last ${data.recent_min} min: +${fmtK(o.recent_bought)} / -${fmtK(o.recent_sold)}` +
+        `   IV ${o.iv ? (o.iv * 100).toFixed(1) + '%' : '-'}   OI ${fmtK(o.oi)}   mid ${o.mid ?? '-'}`;
+    const g = (r.call.gex_1pct || 0) + (r.put.gex_1pct || 0);
+    const gv = gexUnit === 'pct' ? g : g / (data.spot * 0.01);
+    return `${Math.round(r.strike)}   GEX ${fmtB(gv)} ${gexUnit === 'pct' ? 'per 1%' : 'per pt'}\n` + line('CALL', r.call) + '\n' + line('PUT ', r.put);
+}
+function onMove(ev, kind) {
+    if (!data) return;
+    const c = ev.currentTarget.getBoundingClientRect(), mx = ev.clientX - c.left;
+    let text = null; hover = null;
+    if (kind === 'strip' || kind === 'vol') {
+        const col = (kind === 'strip' ? stripCols : volCols).find(k => mx >= k.x0 && mx < k.x1);
+        if (col) { hover = { strike: col.r.strike }; text = strikeTip(col.r); }
+    } else if (timeMap) {
+        const { L, R, w, t0, t1, s } = timeMap, t = t0 + (mx - L) / (w - L - R) * (t1 - t0);
+        const p = s.reduce((a, q) => Math.abs(q.time - t) < Math.abs(a.time - t) ? q : a, s[0]);
+        hover = { time: p.time };
+        text = `${etTime(p.time)} ET   SPX ${p.spot ?? '-'}\ncalls sold ${p.call_sold_pct ?? '-'}%   puts sold ${p.put_sold_pct ?? '-'}%   ATM IV ${p.atm_iv ? (p.atm_iv * 100).toFixed(1) + '%' : '-'}`;
+    }
+    const tip = $('tip');
+    if (text) { tip.textContent = text; tip.style.display = 'block'; tip.style.left = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8) + 'px'; tip.style.top = (ev.clientY + 14) + 'px'; }
+    else tip.style.display = 'none';
+    renderAll();
+}
+[['c-strip', 'strip'], ['c-time', 'time'], ['c-vol', 'vol']].forEach(([id, kind]) => {
+    $(id).addEventListener('mousemove', e => onMove(e, kind));
+    $(id).addEventListener('mouseleave', () => { hover = null; $('tip').style.display = 'none'; renderAll(); });
+});
+window.addEventListener('resize', renderAll);
+window.addEventListener('storage', e => { if (e.key === 'gexUnit') { gexUnit = e.newValue === 'pct' ? 'pct' : 'point'; renderAll(); } });
+
+// ── data ────────────────────────────────────────────────────────────────────────
+async function load() {
+    const p = new URLSearchParams();
+    if (replay) p.set('date', replay);
+    if (atMin != null) p.set('at', etHHMM(atMin));
+    const q = p.toString() ? '?' + p : '';
+    let res;
+    try { res = await fetch('/api/strike_flow/SPX' + q); } catch (_) { setStatus(false, 'server not answering'); return; }
+    if (res.status === 404) { showMsg('This page needs the server restarted once to load its data (restart.bat).'); setStatus(false, 'no data route yet'); return; }
+    const d = await res.json().catch(() => null);
+    if (!d) { showMsg(replay ? `No recorded 0DTE ticks for ${replay}.` : 'No 0DTE ticks recorded yet today.'); setStatus(false, 'no data'); data = null; return; }
+    showMsg('');
+    data = d;
+    renderAll();
+    const s = $('at');
+    if (d.first != null && d.last != null) {
+        s.min = d.first; s.max = d.last;
+        if (!scrubbing) s.value = d.at ?? d.last;
+        $('at-lab').textContent = etTime(+s.value) + ' ET';
+    }
+    $('go-live').style.display = !replay && atMin != null ? '' : 'none';
+    const age = d.as_of ? Date.now() / 1000 - d.as_of : null;
+    const live = !replay && age != null && age < 30;
+    setStatus(live && atMin == null, replay ? `replay ${replay}` : atMin != null ? 'paused at the slider' : d.as_of ? `as of ${new Date(d.as_of * 1000).toLocaleTimeString('en-US', { timeZone: 'America/New_York' })} ET` : '');
+}
+function setStatus(live, text) { $('dot').style.background = live ? GREEN : '#333'; $('asof').textContent = text; }
+function showMsg(t) { $('msg').textContent = t; $('msg').style.display = t ? 'flex' : 'none'; }
+
+async function loadDays() {
+    const days = await fetch('/api/history_days').then(r => r.ok ? r.json() : []).catch(() => []);
+    const sel = $('day'), today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+    const weekday = d => { const w = new Date(d + 'T12:00:00Z').getUTCDay(); return w > 0 && w < 6; };
+    for (const d of days) if (d.date !== today && d.date >= '2026-10-14' && weekday(d.date)) {     // ticks recorded from 2026-10-14
+        const o = document.createElement('option'); o.value = d.date; o.textContent = d.date; sel.appendChild(o);
+    }
+}
+$('day').addEventListener('change', e => { replay = e.target.value; atMin = null; data = null; showMsg('loading…'); load(); });
+// the slider: a minute of the session; today, the latest minute is live
+let scrubbing = false, scrubTimer = null;
+$('at').addEventListener('input', e => {
+    scrubbing = true;
+    const v = +e.target.value;
+    $('at-lab').textContent = etTime(v) + ' ET';
+    clearTimeout(scrubTimer);
+    scrubTimer = setTimeout(() => { atMin = !replay && data && v >= data.last ? null : v; load(); }, 200);
+});
+$('at').addEventListener('change', () => { scrubbing = false; });
+$('go-live').addEventListener('click', () => { atMin = null; load(); });
+
+loadDays();
+load();
+setInterval(() => { if (!replay && atMin == null) load(); }, POLL_MS);
+</script>
+</body>
+</html>

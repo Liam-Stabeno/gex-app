@@ -126,23 +126,31 @@ def _print_reauth_banner() -> None:
 
 
 REAUTH_EVERY_SEC = 15 * 60
+MANUAL_REAUTH_GAP_SEC = 5      # a Schwab login button: a double click opens one window
 _reauth_opened_at = 0.0
 
 
-def request_reauth(renew: bool = False) -> bool:
+def request_reauth(renew: bool = False, manual: bool = False) -> bool:
     """Open the Schwab login (src/auth.py, its own console window) and return True,
     at most once per REAUTH_EVERY_SEC. If a login window is already open auth.py
     doesn't open another (with renew it opens the login page again). It saves new
     tokens to TOKENS_FILE, and get_access_token() picks them up on its next try.
     renew: the login still works but won't last through the next session.
-    GEX_NO_AUTO_REAUTH=1 turns this off (scripts, tests)."""
+    manual: someone clicked a Schwab login button: auth.py as reauth.bat runs it, any
+    time (a double click within MANUAL_REAUTH_GAP_SEC opens one).
+    GEX_NO_AUTO_REAUTH=1 turns off the automatic ones (scripts, tests)."""
     global _reauth_opened_at
-    if os.environ.get('GEX_NO_AUTO_REAUTH') == '1' or time.time() - _reauth_opened_at < REAUTH_EVERY_SEC:
+    since = time.time() - _reauth_opened_at
+    if manual:
+        if since < MANUAL_REAUTH_GAP_SEC:
+            return False
+    elif os.environ.get('GEX_NO_AUTO_REAUTH') == '1' or since < REAUTH_EVERY_SEC:
         return False
     _reauth_opened_at = time.time()
     import subprocess
     import sys
-    cmd = [sys.executable, os.path.join(_SRC_DIR, 'auth.py'), '--renew' if renew else '--auto']
+    flag = [] if manual else ['--renew' if renew else '--auto']
+    cmd = [sys.executable, os.path.join(_SRC_DIR, 'auth.py'), *flag]
     flags = subprocess.CREATE_NEW_CONSOLE
     # Outside the dashboard's job object, so a dashboard restart doesn't close it
     for extra in (subprocess.CREATE_BREAKAWAY_FROM_JOB, 0):

@@ -4,7 +4,8 @@ Windows windows.
 
 GEXDash.exe opens the control panel only. Its buttons open a panel of the dashboard page
 (?panel=price | gex | rolling | ddoi, or the whole page), or one chart (gex0: the 0DTE GEX,
-gexlater: the dated one with its slider) in its own window, or bring that window to the
+gexlater: the dated one with its slider, charm, flow: the /flow page of 0DTE contracts
+bought / sold by strike) in its own window, or bring that window to the
 front when it's already open; ✕ closes one. '+ Rolling chart' opens one more single rolling
 profile chart every click (?panel=rp1&inst=N: its own time frame and Volume / Flow GEX,
 kept per number). Closing the control panel closes them all. Each window (the control panel
@@ -49,10 +50,13 @@ PANELS = {   # panel: (window title, default x, y, width, height); 'all' = the w
     'gex0':    ('GEX Dash · 0DTE GEX',        60, 100, 760, 820),
     'gexlater': ('GEX Dash · Later GEX',      120, 100, 760, 820),
     'charm':   ('GEX Dash · Charm map',       180, 100, 620, 760),
+    'flow':    ('GEX Dash · 0DTE flow',       100, 60, 1500, 900),
 }
+PAGES = {'all': '/', 'flow': '/flow'}   # a panel that's its own page; the rest are /?panel=<name>
 LABELS = {'price': 'Price', 'gex': 'GEX', 'rolling': 'Rolling profile', 'ddoi': 'Dealer OI', 'all': 'Whole dashboard',
-          'gex0': '0DTE GEX', 'gexlater': 'Later GEX (date slider)', 'charm': 'Charm map'}
-SINGLES = ('gex0', 'gexlater', 'charm')  # under SINGLE CHARTS in the panel; 'Open all' opens the first four
+          'gex0': '0DTE GEX', 'gexlater': 'Later GEX (date slider)', 'charm': 'Charm map',
+          'flow': '0DTE flow (bought / sold)'}
+SINGLES = ('gex0', 'gexlater', 'charm', 'flow')  # under SINGLE CHARTS in the panel; 'Open all' opens the first four
 SOLO = 'rp1'                    # single rolling profile charts: windows 'rp1-1', 'rp1-2', ...
 SOLO_TITLE = 'GEX Dash · Rolling chart {n}'
 SOLO_PLACE = lambda n: (240 + 30 * (n - 1), 80 + 30 * (n - 1), 520, 760)
@@ -64,6 +68,10 @@ BACKGROUND = '#0a0a0f'          # the page's own, so a window never flashes whit
 MUTEX = 'Local\\GEXDashControlPanel'
 START_TASK = 'GEXDashboard'     # the 6:14 scheduled task (start.bat runs it too)
 START_WAIT_SEC = 60             # Start server waits this long for the server to answer
+LOGIN_CHECK_SEC = 30            # the control panel's Schwab login note: read this often
+# the app's own folder: GEXDash.exe sits in <app>\desktop\dist, gexdash.py in <app>\desktop
+PROJECT = os.path.dirname(os.path.dirname(os.path.dirname(sys.executable)) if getattr(sys, 'frozen', False)
+                          else os.path.dirname(os.path.abspath(__file__)))
 user32 = ctypes.windll.user32
 _mutex = None                  # held while the control panel is open (already_running)
 
@@ -104,6 +112,11 @@ PANEL_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
            font: 12px 'Courier New', monospace; padding: 7px; cursor: pointer; margin: -4px 0 12px; }
   #start.show { display: block; }  #start:hover:enabled { border-color: #00ff88; }
   #start:disabled { color: #6f6f82; border-color: #2a2a3e; background: #12121a; cursor: default; }
+  #login { width: 100%; background: #24180d; color: #ffb347; border: 1px solid #ffb34766; border-radius: 5px;
+           font: 12px 'Courier New', monospace; padding: 7px; cursor: pointer; margin: 0 0 6px; }
+  #login:hover { border-color: #ffb347; }
+  #login-note { color: #ff4466; font-size: 10px; line-height: 1.4; margin: 0 0 10px; }
+  #login-note:empty { display: none; }
   .hint { color: #6f6f82; font-size: 10px; line-height: 1.5; margin-top: 12px; }
   .sec { color: #6f6f82; font-size: 10px; letter-spacing: 2px; margin: 14px 0 6px; }
   .spawn .open { color: #00d4ff; }
@@ -112,6 +125,8 @@ PANEL_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
   <h1>GEX DASH<button id="pin" title="Keep this panel above every other window">&#128204; ON TOP</button></h1>
   <div class="srv">server <b id="srv">checking&hellip;</b></div>
   <button id="start">&#9654; Start server</button>
+  <button id="login" title="Open the Schwab login window (the same as reauth.bat)">&#128273; Schwab login</button>
+  <div id="login-note"></div>
   <div id="rows">%ROWS%</div>
   <div class="all"><button id="open-all">Open all</button><button id="close-all">Close all</button></div>
   <div class="sec">SINGLE CHARTS</div>
@@ -139,6 +154,11 @@ PANEL_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
   const start = document.getElementById('start');
   const showStarting = () => { start.disabled = true; start.textContent = 'Starting…'; };
   start.onclick = () => { showStarting(); call('start_server'); };
+  const login = document.getElementById('login');
+  login.onclick = () => ready.then(() => api().schwab_login()).then(err => {
+    login.textContent = err ? err : 'Login window opened: log in there';
+    setTimeout(() => { login.innerHTML = '&#128273; Schwab login'; }, 8000);
+  });
   async function refresh() {
     const x = api();
     if (!x) return;
@@ -150,6 +170,7 @@ PANEL_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
     srv.textContent = s.server ? 'running' : s.starting ? 'starting…' : s.start_error || 'not answering (starts 6:14 AM PT)';
     srv.className = s.server ? 'up' : '';
     start.classList.toggle('show', !s.server);
+    document.getElementById('login-note').textContent = s.login || '';
     if (s.starting) showStarting();
     else { start.disabled = false; start.textContent = '▶ Start server'; }
   }
@@ -184,6 +205,96 @@ def on_a_screen(x, y, w, h) -> bool:
         if x + w - 100 > s.x and x + 100 < s.x + s.width and y + 60 > s.y and y < s.y + s.height - 60:
             return True
     return False
+
+
+# ── keeping every window where it can be reached ─────────────────────────────────
+# 2026-12-11: after a crash and two restarts the control panel came back minimized, and
+# restoring it put it at x 3728 with the screens ending at 2560: nothing on screen to click.
+# Once a second each window's restore place (minimized or maximized ones too) is checked
+# against the monitors Windows has now; one whose title bar can't be reached is moved to
+# its default place on the main monitor.
+
+class _RECT(ctypes.Structure):
+    _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long), ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
+
+
+class _PLACEMENT(ctypes.Structure):
+    _fields_ = [('length', ctypes.c_uint), ('flags', ctypes.c_uint), ('showCmd', ctypes.c_uint),
+                ('ptMin', _POINT), ('ptMax', _POINT), ('rcNormal', _RECT)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [('cbSize', ctypes.c_ulong), ('rcMonitor', _RECT), ('rcWork', _RECT), ('dwFlags', ctypes.c_ulong)]
+
+
+_MONITOR_PROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_RECT), ctypes.c_void_p)
+
+
+def work_areas() -> list:
+    """(left, top, right, bottom, primary) of each monitor's work area (less the taskbar), now"""
+    out = []
+
+    def one(hmon, _hdc, _rect, _data):
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(mi)
+        if user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(mi)):
+            r = mi.rcWork
+            out.append((r.left, r.top, r.right, r.bottom, bool(mi.dwFlags & 1)))
+        return 1
+    user32.EnumDisplayMonitors(None, None, _MONITOR_PROC(one), 0)
+    return out
+
+
+def title_bar_reachable(left, top, right, bottom, areas) -> bool:
+    """100 px of the window's title bar (its top 30 px) are on some monitor: enough to drag it"""
+    return any(min(right, r) - max(left, l) >= 100 and min(top + 30, b) - max(top, t) >= 20
+               for l, t, r, b, _ in areas)
+
+
+def reachable_place(left, top, right, bottom, areas, default_xy):
+    """None when the window can be reached where it is; else (left, top, right, bottom) at its
+    default place on the main monitor, shrunk to fit it"""
+    if not areas or title_bar_reachable(left, top, right, bottom, areas):
+        return None
+    l, t, r, b, _ = next((a for a in areas if a[4]), areas[0])
+    w, h = min(right - left, r - l - 40), min(bottom - top, b - t - 40)
+    x = min(max(l + default_xy[0], l + 20), r - w - 20)
+    y = min(max(t + default_xy[1], t + 20), b - h - 20)
+    return x, y, x + w, y + h
+
+
+def keep_reachable(h, default_xy) -> bool:
+    """move window `h` onto the main monitor when its title bar is on none (its restore
+    place, so a minimized or maximized window comes back on screen too); True if moved"""
+    if not h or not user32.IsWindowVisible(h):
+        return False
+    wp = _PLACEMENT()
+    wp.length = ctypes.sizeof(wp)
+    if not user32.GetWindowPlacement(h, ctypes.byref(wp)):
+        return False
+    rc = wp.rcNormal
+    new = reachable_place(rc.left, rc.top, rc.right, rc.bottom, work_areas(), default_xy)
+    if new is None:
+        return False
+    wp.rcNormal = _RECT(*new)
+    wp.flags = 0
+    # the same state, without taking the focus: minimized 2 -> 7, normal 1 -> 4 (maximized stays)
+    wp.showCmd = {2: 7, 1: 4}.get(wp.showCmd, wp.showCmd)
+    return bool(user32.SetWindowPlacement(h, ctypes.byref(wp)))
+
+
+def default_xy(name: str) -> tuple:
+    if name == CONTROL:
+        return CONTROL_PLACE[:2]
+    if name in PANELS:
+        return PANELS[name][1:3]
+    if name.startswith(SOLO + '-'):
+        return SOLO_PLACE(int(name.split('-')[1]))[:2]
+    return 100, 100
 
 
 def server_up() -> bool:
@@ -271,7 +382,7 @@ class App:
             if win is None:
                 title, *place = PANELS[name]
                 x, y, w, h, mx, top = self.place(name, *place)
-                url = SERVER + ('/' if name == 'all' else f'/?panel={name}')
+                url = SERVER + PAGES.get(name, f'/?panel={name}')
                 up = server_up()
                 win = webview.create_window(
                     title, url=url if up else None, html=None if up else WAITING.format(server=SERVER, url=url),
@@ -313,6 +424,32 @@ class App:
                 failed = str(e)
             if failed:
                 self.start_at, self.start_error = 0, f'could not start: {failed}'
+
+    def schwab_login(self) -> str:
+        """the control panel's Schwab login: reauth.bat in its own window (auth.py: with a
+        login window already open it shows the Schwab login page again)"""
+        bat = os.path.join(PROJECT, 'reauth.bat')
+        if not os.path.exists(bat):
+            return f'reauth.bat not found in {PROJECT}'
+        try:
+            subprocess.Popen(['cmd.exe', '/c', bat], cwd=PROJECT, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        except OSError as e:
+            return f'could not open the login window: {e}'
+        self.login_at = 0                                 # read the note again soon after
+        return ''
+
+    def login_note(self) -> str:
+        """the server's Schwab login warning (it lapses before the next session ends), read
+        every LOGIN_CHECK_SEC; '' while it's fine or the server is down"""
+        if time.time() - getattr(self, 'login_at', 0) >= LOGIN_CHECK_SEC:
+            self.login_at, text = time.time(), ''
+            try:
+                with urllib.request.urlopen(SERVER + '/api/login_warning', timeout=2) as r:
+                    text = json.loads(r.read()).get('text') or ''
+            except Exception:
+                pass
+            self.login_text = text
+        return getattr(self, 'login_text', '')
 
     def server_status(self) -> dict:
         """server: it answers; starting: Start server is waiting for that; start_error: why it
@@ -368,6 +505,8 @@ class App:
                     form = win.native
                     if form is None:
                         continue
+                    if not self.test and keep_reachable(hwnd(win), default_xy(name)):
+                        continue                          # moved: its new place is saved next round
                     mode = str(form.WindowState)          # Normal / Maximized / Minimized
                     now = dict(self.state.get(name, {}))
                     if mode == 'Normal':
@@ -422,7 +561,11 @@ class Api:
         return self._app.toggle_top(CONTROL)
 
     def status(self):
-        return {'open': [n for n in self._app.windows if n != CONTROL], **self._app.server_status()}
+        return {'open': [n for n in self._app.windows if n != CONTROL], **self._app.server_status(),
+                'login': self._app.login_note()}
+
+    def schwab_login(self):
+        return self._app.schwab_login()
 
 
 class WindowApi:
@@ -447,6 +590,7 @@ def already_running() -> bool:
     h = user32.FindWindowW(None, CONTROL_TITLE)
     if h:
         user32.ShowWindow(h, 9 if user32.IsIconic(h) else 5)
+        keep_reachable(h, CONTROL_PLACE[:2])
         user32.SetForegroundWindow(h)
     return True
 

@@ -613,6 +613,11 @@
             padding: 6px 12px; text-align: center; font-size: 0.8rem; font-weight: 600;
             background: #2b0d0d; color: #ff4444; border-bottom: 1px solid #ff4444;
         }
+        #login-warning button {
+            margin-left: 12px; padding: 2px 10px; cursor: pointer; font: inherit; letter-spacing: 1px;
+            background: #3a1010; color: #ffd0d0; border: 1px solid #ff4444; border-radius: 3px;
+        }
+        #login-warning button:hover { background: #ff4444; color: #fff; }
     </style>
 </head>
 <body>
@@ -4028,9 +4033,31 @@
                 if (!res.ok) return;
                 const { text } = await res.json();
                 const bar = document.getElementById('login-warning');
+                if (bar.dataset.text === (text || '')) return;     // a click's note stays until it changes
+                bar.dataset.text = text || '';
                 bar.textContent = text || '';
                 bar.style.display = text ? 'block' : 'none';
+                if (text) {
+                    const b = document.createElement('button');
+                    b.textContent = 'LOG IN NOW';
+                    b.title = 'Open the Schwab login window (the same as reauth.bat)';
+                    b.onclick = startSchwabLogin;
+                    bar.appendChild(b);
+                }
             } catch (e) { /* silent */ }
+        }
+        // the banner's LOG IN NOW: the server opens the Schwab login window (auth.py)
+        async function startSchwabLogin(ev) {
+            const b = ev.currentTarget;
+            b.disabled = true;
+            try {
+                const res = await fetch('/api/reauth', { method: 'POST' });
+                const { opened } = await res.json();
+                b.textContent = opened ? 'LOGIN WINDOW OPENED: LOG IN THERE' : 'OPENED A MOMENT AGO';
+            } catch (e) {
+                b.textContent = 'SERVER NOT ANSWERING: RUN reauth.bat';
+            }
+            setTimeout(() => { b.disabled = false; b.textContent = 'LOG IN NOW'; }, 8000);
         }
         fetchLoginWarning();
         setInterval(fetchLoginWarning, 60000);
