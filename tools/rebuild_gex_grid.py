@@ -22,8 +22,15 @@ field. Written: every minute before the first recorded snapshot, and every hole 
 of GAP_MINUTES or more (a minute or two the grid skipped is left alone). Recorded files
 are never touched. Re-running replaces the rebuilt file (derived data, not market data).
 
+A whole session with nothing recorded (no chain at all) can't be rebuilt from an older
+day's chain: tested 2026-12-04 on recorded days, one session's stale open interest put net
+GEX off by up to half the total and missed the biggest 0DTE strike most of the time. It can
+when Schwab's chain was saved after that session, before the overnight open interest update
+(--oi-capture: data/oi_capture_SPX_<date>.json.gz, raw chains plus the expired 0DTE's quotes).
+
     python tools/rebuild_gex_grid.py 2026-10-19            # rebuild
     python tools/rebuild_gex_grid.py 2026-10-19 --check    # compare with a recorded snapshot
+    python tools/rebuild_gex_grid.py 2026-12-04 --oi-capture data/oi_capture_SPX_2026-12-04.json.gz
 """
 import argparse
 import csv
@@ -32,7 +39,7 @@ import os
 import re
 import sys
 from bisect import bisect_right
-from datetime import date, datetime, time as dtime
+from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
@@ -279,10 +286,114 @@ def rebuild(day: str, data_dir: str) -> str:
     return out_path
 
 
+CHAIN_STRIKES = 150                         # the live chain's strikeCount: strikes either side of spot
+CHAIN_DAYS = 30                             # ...and its expirations (gex.fetch_option_chain)
+
+
+def _num(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v else None
+
+
+def capture_base(capture: dict, day: str, spot: float) -> tuple:
+    """(grid expirations, contracts) from an open-interest capture: Schwab's raw chain per
+    expiration, saved after a session the app missed while it still showed that session's
+    open interest. Expirations within CHAIN_DAYS and the CHAIN_STRIKES strikes either side of
+    spot, as the live grid fetched them. The day's own expiration gets no vol (its chain vol
+    is from after expiry): its trades or VIX1D give it."""
+    last = (date.fromisoformat(day) + timedelta(days=CHAIN_DAYS)).isoformat()
+    exps = sorted(e for e in capture['chains'] if day <= e <= last)
+    contracts = []
+    for exp in exps:
+        by_k = {}
+        for side, key in (('c', 'callExpDateMap'), ('p', 'putExpDateMap')):
+            for strikes in (capture['chains'][exp].get(key) or {}).values():
+                for k_s, opts in strikes.items():
+                    for o in opts or []:
+                        by_k.setdefault(float(k_s), []).append((side, o))
+        ks = sorted(by_k)
+        i = bisect_right(ks, spot)
+        for k in ks[max(i - CHAIN_STRIKES, 0):i + CHAIN_STRIKES]:
+            for side, o in by_k[k]:
+                oi = int(_num(o.get('openInterest')) or 0)
+                if oi <= 0:
+                    continue
+                iv = _num(o.get('volatility'))
+                iv = iv / 100.0 if exp != day and iv and 0 < iv < 500 else None
+                contracts.append((exp, k, side, oi, iv))
+    return exps, contracts
+
+
+def rebuild_from_capture(day: str, capture_path: str, data_dir: str) -> str:
+    """A whole session the app missed, from an open-interest capture taken after it (open
+    interest is fixed for a session until Schwab's overnight update), the day's trade bars
+    for vol (the 0DTE's untraded contracts: VIX1D) and SPX 1-minute closes. Writes every
+    9:30-15:59 minute to gex_grid_rebuilt_<sym>_<day>.jsonl. A day with recorded snapshots
+    uses rebuild()."""
+    if day_file(f'gex_grid_{SYM}_{day}.jsonl', data_dir):
+        raise SystemExit(f'{day}: has recorded snapshots: rebuild it without --oi-capture')
+    with open_text(capture_path) as f:
+        cap = json.load(f)
+    if cap.get('session') != day:
+        raise SystemExit(f'{capture_path} holds the open interest of {cap.get("session")}, not {day}')
+    d = date.fromisoformat(day)
+    open_ms = int(datetime.combine(d, dtime(9, 30), ET).timestamp() * 1000)
+    candles = load_range('$SPX', open_ms, open_ms + 390 * 60_000)
+    if not candles:
+        raise SystemExit(f'{day}: no SPX 1-minute closes')
+    closes = {c['datetime'] // 1000: float(c['close']) for c in candles}
+    spot_at = lambda t: closes.get(t - t % 60)
+    vix = sorted((c['datetime'] // 1000, float(c['close']) / 100.0)
+                 for c in load_range('$VIX1D', open_ms, open_ms + 390 * 60_000))
+    vix_t = [t for t, _ in vix]
+
+    def vix_at(ts):
+        i = bisect_right(vix_t, ts - 59) - 1                # the minute's own bar, else the latest before
+        return vix[i][1] if i >= 0 else None
+
+    exps, contracts = capture_base(cap, day, float(candles[0]['close']))
+    bars = load_bars(day, data_dir)
+    lookup = bar_iv_lookup(bars, spot_at) if bars else None
+
+    out_path = os.path.join(data_dir, f'gex_grid_rebuilt_{SYM}_{day}.jsonl')
+    tmp = out_path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        for c in candles:
+            ts = c['datetime'] // 1000 + 59
+            when = datetime.fromtimestamp(ts, ET)
+
+            n_vix = [0]
+
+            def iv_at(con, ts=ts):
+                v = lookup(con, ts) if lookup else None
+                if v is None and con[0] == day:
+                    v = vix_at(ts)
+                    n_vix[0] += v is not None
+                return v
+            rows, n_live = grid_rows(contracts, float(c['close']), when, exps, iv_at)
+            f.write(json.dumps({'ts': when.isoformat(timespec='seconds'), 'spot': float(c['close']), 'exp': exps,
+                                'rows': rows, 'rebuilt': {'iv_from_trades': n_live - n_vix[0], 'iv_from_vix1d': n_vix[0],
+                                                          'contracts': len(contracts),
+                                                          'base': f'oi capture {cap.get("captured_at")}'}},
+                               separators=(',', ':')) + '\n')
+    os.replace(tmp, out_path)
+    print(f'{day}: rebuilt {len(candles)} minutes from the open-interest capture ({len(contracts):,} contracts, '
+          f'{len(exps)} expirations), vol from {len(bars):,} contracts\' trades, VIX1D for untraded 0DTE '
+          f'-> {os.path.basename(out_path)}')
+    return out_path
+
+
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('day')
     ap.add_argument('--check', action='store_true')
+    ap.add_argument('--oi-capture', help='a whole missed day: data/oi_capture_SPX_<day>.json.gz taken after it')
     ap.add_argument('--data-dir', default=DATA_DIR)
     a = ap.parse_args()
-    (check if a.check else rebuild)(a.day, os.path.abspath(a.data_dir))
+    if a.oi_capture:
+        rebuild_from_capture(a.day, a.oi_capture, os.path.abspath(a.data_dir))
+    else:
+        (check if a.check else rebuild)(a.day, os.path.abspath(a.data_dir))

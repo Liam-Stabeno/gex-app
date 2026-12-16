@@ -160,3 +160,96 @@ def test_heatmap_puts_rebuilt_minutes_first_for_the_chart_only(day_files, monkey
     p.write_text(p.read_text().splitlines()[0] + "\n", encoding="utf-8")
     h2 = gs.load_heatmap("SPX", day=date(2026, 10, 19), data_dir=day_files, rebuilt=True)
     assert len(h2["times"]) == 3 and h2["rebuilt_until"] == ts("09:30") + 59
+
+
+# ── a whole missed session, from an open-interest capture taken after it ──────────────────
+CAP_DAY = "2026-12-04"
+
+
+def cap_ts(hm: str) -> int:
+    return int(datetime.fromisoformat(f"{CAP_DAY}T{hm}:00-05:00").timestamp())
+
+
+def chain(exp: str, calls: dict, puts: dict) -> dict:
+    """Schwab's raw chain shape: {strike: (oi, vol %)} per side."""
+    key = f"{exp}:0"
+    side = lambda d: {key: {f"{k:.1f}": [{"openInterest": oi, "volatility": vol}] for k, (oi, vol) in d.items()}}
+    return {"callExpDateMap": side(calls), "putExpDateMap": side(puts)}
+
+
+@pytest.fixture
+def capture_files(tmp_path, monkeypatch):
+    """Nothing recorded on 12/04. The capture: the expired 0DTE (vol after expiry: junk), a
+    12/07 expiration, and one past the 30-day window. VIX1D 20% at 9:30."""
+    cap = {"captured_at": f"{CAP_DAY}T17:32:13-05:00", "session": CAP_DAY, "chains": {
+        CAP_DAY: chain(CAP_DAY, {7300.0: (100, 4.0)}, {7300.0: (200, 630.0)}),
+        "2026-12-07": chain("2026-12-07", {7300.0: (50, 14.0), 7350.0: (0, 14.0)}, {}),
+        "2027-01-15": chain("2027-01-15", {7300.0: (999, 15.0)}, {})}}
+    path = tmp_path / f"oi_capture_SPX_{CAP_DAY}.json"
+    path.write_text(json.dumps(cap), encoding="utf-8")
+    series = {"$SPX": [{"datetime": cap_ts("09:30") * 1000, "close": 7290.0},
+                       {"datetime": cap_ts("09:31") * 1000, "close": 7295.0}],
+              "$VIX1D": [{"datetime": cap_ts("09:30") * 1000, "close": 20.0}]}
+    monkeypatch.setattr(rb, "load_range", lambda sym, a, b: [c for c in series[sym] if a <= c["datetime"] < b])
+    return tmp_path, path
+
+
+def test_capture_base_keeps_the_live_window_and_leaves_the_0dte_vol_to_trades(capture_files):
+    _, path = capture_files
+    cap = json.loads(path.read_text(encoding="utf-8"))
+    exps, contracts = rb.capture_base(cap, CAP_DAY, 7290.0)
+    assert exps == [CAP_DAY, "2026-12-07"], "the live chain's 30 days"
+    assert sorted(contracts) == [(CAP_DAY, 7300.0, "c", 100, None), (CAP_DAY, 7300.0, "p", 200, None),
+                                 ("2026-12-07", 7300.0, "c", 50, 0.14)], "no OI: left out; 0DTE vol: none"
+
+
+def test_capture_base_takes_the_chain_strike_count_either_side(capture_files, monkeypatch):
+    monkeypatch.setattr(rb, "CHAIN_STRIKES", 1)
+    cap = {"chains": {"2026-12-07": chain("2026-12-07", {7200.0: (1, 14.0), 7300.0: (1, 14.0), 7400.0: (1, 14.0)}, {})}}
+    assert [c[1] for c in rb.capture_base(cap, CAP_DAY, 7290.0)[1]] == [7200.0, 7300.0]
+
+
+def test_rebuilds_the_whole_session_from_the_capture(capture_files):
+    data_dir, path = capture_files
+    lines = [json.loads(l) for l in Path(rb.rebuild_from_capture(CAP_DAY, str(path), str(data_dir))).read_text().splitlines()]
+    assert [l["ts"][11:19] for l in lines] == ["09:30:59", "09:31:59"]
+    assert lines[1]["rebuilt"] == {"iv_from_trades": 0, "iv_from_vix1d": 2, "contracts": 3,
+                                   "base": f"oi capture {CAP_DAY}T17:32:13-05:00"}
+    for line in lines:                       # 0DTE on VIX1D (the latest bar for 9:31), 12/07 on its chain vol
+        spot, when = line["spot"], datetime.fromisoformat(line["ts"])
+        g = lambda exp, iv: round(bs._bs_gamma(spot, 7300.0, bs.t_to_close(exp, now=when), rb.RISK_FREE, iv), 3)
+        assert gex_at(line["rows"], line["exp"], CAP_DAY, 7300.0) == round((g(CAP_DAY, 0.20) * 100 - g(CAP_DAY, 0.20) * 200) * 100 * spot)
+        assert gex_at(line["rows"], line["exp"], "2026-12-07", 7300.0) == round(g("2026-12-07", 0.14) * 50 * 100 * spot)
+
+
+def test_capture_rebuild_takes_0dte_vol_from_trades(capture_files):
+    data_dir, path = capture_files
+    T = bs.t_to_close(CAP_DAY, now=datetime.fromisoformat(f"{CAP_DAY}T09:30:59-05:00"))
+    px = bs._bs_price(7290.0, 7300.0, T, rb.RISK_FREE, 0.25, "c")
+    (data_dir / f"option_trade_bars_SPX_{CAP_DAY}.csv").write_text(
+        "time,symbol,expiry,strike,side,open,high,low,close,volume\n"
+        f"{cap_ts('09:30')},SPXW  261204C07300000,{CAP_DAY},7300.0,call,{px},{px},{px},{px},3\n", encoding="utf-8")
+    first = json.loads(Path(rb.rebuild_from_capture(CAP_DAY, str(path), str(data_dir))).read_text().splitlines()[0])
+    assert (first["rebuilt"]["iv_from_trades"], first["rebuilt"]["iv_from_vix1d"]) == (1, 1)
+    g = lambda iv: round(bs._bs_gamma(7290.0, 7300.0, T, rb.RISK_FREE, iv), 3)
+    assert gex_at(first["rows"], first["exp"], CAP_DAY, 7300.0) == round((g(0.25) * 100 - g(0.20) * 200) * 100 * 7290.0)
+
+
+def test_capture_rebuild_refuses_a_recorded_day_or_another_days_capture(capture_files):
+    data_dir, path = capture_files
+    with pytest.raises(SystemExit):
+        rb.rebuild_from_capture("2026-12-03", str(path), str(data_dir))
+    (data_dir / f"gex_grid_SPX_{CAP_DAY}.jsonl").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        rb.rebuild_from_capture(CAP_DAY, str(path), str(data_dir))
+
+
+def test_a_day_with_only_rebuilt_minutes_shows_on_the_chart_and_in_replay_not_in_stats(capture_files, monkeypatch):
+    data_dir, path = capture_files
+    monkeypatch.setattr(gs, "_hm_cache", {})
+    rb.rebuild_from_capture(CAP_DAY, str(path), str(data_dir))
+    assert gs.load_heatmap("SPX", day=date(2026, 12, 4), data_dir=data_dir)["times"] == [], "stats: recorded only"
+    h = gs.load_heatmap("SPX", day=date(2026, 12, 4), data_dir=data_dir, rebuilt=True)
+    assert h["times"] == [cap_ts("09:30") + 59, cap_ts("09:31") + 59] and h["rebuilt"] == [True, True]
+    assert h["rebuilt_until"] == cap_ts("09:31") + 59 and 7300.0 in h["strikes"]
+    assert {"date": CAP_DAY, "levels": False, "heatmap": True, "es_split": False, "flow": False} in gs.history_days("SPX", str(data_dir))

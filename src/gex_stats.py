@@ -310,11 +310,11 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
     # no columns yet (pre-market), but still the red days: the page builds their buttons from it
     empty = {'times': [], 'spots': [], 'strikes': [], 'all': [], 'odte': [], 'week': [], 'full': [], 'rebuilt_until': None,
              **({'red': red_list} if red else {}), **{f'x:{e}': [] for e in exps}}
-    if not path:
-        return empty
     rb_path = day_file(f'gex_grid_rebuilt_{sym}_{day.isoformat()}.jsonl', data_dir) if rebuilt else None
+    if not path and not rb_path:              # (a day the app missed whole can have rebuilt minutes only)
+        return empty
     done_key = None
-    if path.endswith('.gz'):
+    if path and path.endswith('.gz'):
         st = os.stat(path)
         rb_st = os.stat(rb_path) if rb_path else None
         done_key = (path, st.st_size, st.st_mtime, band, rb_st and (rb_path, rb_st.st_size, rb_st.st_mtime), exps)
@@ -326,13 +326,15 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
     # Session only: until 2026-10-08 the grid also ran 16:00-16:15, when the expired
     # 0DTE still showed huge gamma (a fake -351M wall). Those lines stay in the file.
     snaps = [x for x in _hm_snapshots(path, day.isoformat())
-             if datetime.fromtimestamp(x[0], ET).time() < dtime(16, 0)]
-    if not snaps:
+             if datetime.fromtimestamp(x[0], ET).time() < dtime(16, 0)] if path else []
+    if not snaps and not rb_path:
         return empty
     # rebuilt minutes fill what wasn't recorded: a recorded snapshot wins its own minute
     rec_min = {t // 60 for t, _, _ in snaps}
     fill = [x for x in _hm_rebuilt(rb_path, day.isoformat()) if x[0] // 60 not in rec_min] if rb_path else []
-    early = [x for x in fill if x[0] < snaps[0][0]]
+    if not snaps and not fill:
+        return empty
+    early = [x for x in fill if not snaps or x[0] < snaps[0][0]]
     fill_t = {t for t, _, _ in fill}
     snaps = sorted(fill + snaps, key=lambda x: x[0])
     spots = [sp for _, sp, _ in snaps if sp]
@@ -357,7 +359,7 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
             far = full[max(bisect_right(full_t, t) - 1, 0)][1]        # (before the first: the first)
             out['full'].append([round((by_k[k][0] if k in by_k else 0) + far.get(k, 0)) for k in strikes])
     for e in exps:                                        # one expiration per red day
-        one = {t: g for t, _, g in _hm_snapshots(path, day.isoformat(), e)}
+        one = {t: g for t, _, g in _hm_snapshots(path, day.isoformat(), e)} if path else {}
         if fill:
             one.update({t: g for t, _, g in _hm_rebuilt(rb_path, day.isoformat(), e) if t in fill_t})
         out[f'x:{e}'] = [[round(one.get(t, {}).get(k, 0)) for k in strikes] for t in out['times']]
@@ -702,6 +704,8 @@ def history_days(sym: str = 'SPX', data_dir: str = _DATA_DIR) -> list:
         days.setdefault(f[-14:-4], {})['levels'] = True
     for f in glob.glob(os.path.join(data_dir, f'gex_grid_{sym}_2*.jsonl*')):
         days.setdefault(os.path.basename(f)[len(f'gex_grid_{sym}_'):][:10], {})['heatmap'] = True
+    for f in glob.glob(os.path.join(data_dir, f'gex_grid_rebuilt_{sym}_2*.jsonl*')):    # a missed day rebuilt whole
+        days.setdefault(os.path.basename(f)[len(f'gex_grid_rebuilt_{sym}_'):][:10], {})['heatmap'] = True
     for f in glob.glob(os.path.join(data_dir, 'volume_split_ES_2*.csv')):
         days.setdefault(f[-14:-4], {})['es_split'] = True
     for f in glob.glob(os.path.join(data_dir, 'flow_alerts_2*.json')):
