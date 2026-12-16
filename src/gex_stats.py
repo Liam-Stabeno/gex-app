@@ -577,15 +577,41 @@ def open_text(path: str):
     return gzip.open(path, 'rt', encoding='utf-8') if path.endswith('.gz') else open(path, encoding='utf-8')
 
 
+HISTORY_FILES = ('option_trade_bars_', 'option_daily_bars_')   # merged into by option_history's pulls
+
+
+def _history_pull_running(data_dir: str) -> bool:
+    """A pull holds data/option_history.lock. Its saves read a day's .gz and plain file and
+    write a merged plain file; gzipping that plain file between the pull's read and its write
+    deleted the rows it had just saved, and the pull had already marked those contracts done
+    (possible whenever the app started during a backfill)."""
+    path = os.path.join(data_dir, 'option_history.lock')
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path) as f:
+            pid = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return True                       # just being written: a pull is starting
+    if not pid:
+        return True
+    from option_history import _pid_alive
+    return _pid_alive(pid)
+
+
 def archive_old_files(sym: str = 'SPX', today=None, data_dir: str = _DATA_DIR) -> list:
-    """Gzip finished day files (dated before today). Verified before the original goes."""
+    """Gzip finished day files (dated before today). Verified before the original goes. The
+    option bar files are left for later while a pull holds the option history lock."""
     import gzip, re, shutil
     today = today or datetime.now(ET).date()
+    busy = _history_pull_running(data_dir)
     done = []
     for pat in ARCHIVE_PATTERNS:
         for path in glob.glob(os.path.join(data_dir, pat.format(sym=sym))):
             m = re.search(r'(\d{4}-\d{2}-\d{2})', os.path.basename(path))
             if not m or datetime.strptime(m.group(1), '%Y-%m-%d').date() >= today:
+                continue
+            if busy and os.path.basename(path).startswith(HISTORY_FILES):
                 continue
             gz, tmp = path + '.gz', path + '.gz.tmp'
             with open(path, 'rb') as src, gzip.open(tmp, 'wb', compresslevel=6) as dst:

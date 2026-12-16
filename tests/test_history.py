@@ -200,6 +200,26 @@ def test_save_bars_keeps_rows_of_an_already_gzipped_day(tmp_path):
     assert [l.split(",")[:2] for l in lines[1:]] == [["100", "A"], ["200", "A"], ["300", "B"]]
 
 
+
+def test_archive_leaves_bar_files_alone_while_a_pull_holds_the_lock(tmp_path):
+    import gzip as gz
+    import gex_stats
+    from datetime import date
+    row = lambda t, s: [t, s, "2026-09-01", 7800.0, "call", 1.0, 1.0, 1.0, 1.0, 5]
+    oh.save_bars({"2026-09-01": [row(100, "A")]}, str(tmp_path))
+    (tmp_path / "option_chain_SPX_2026-09-01.csv").write_text("time\n1\n", encoding="utf-8")
+    lock = tmp_path / "option_history.lock"
+    lock.write_text(str(os.getpid()), encoding="utf-8")          # a live pull
+    done = gex_stats.archive_old_files("SPX", today=date(2026, 10, 1), data_dir=str(tmp_path))
+    assert done == ["option_chain_SPX_2026-09-01.csv.gz"], "other day files still go"
+    assert (tmp_path / "option_trade_bars_SPX_2026-09-01.csv").exists(), "the pull's file is left"
+    lock.write_text("999999", encoding="utf-8")                   # its holder is gone: a stale lock
+    assert gex_stats.archive_old_files("SPX", today=date(2026, 10, 1), data_dir=str(tmp_path)) == \
+        ["option_trade_bars_SPX_2026-09-01.csv.gz"]
+    lock.unlink()
+    with gz.open(tmp_path / "option_trade_bars_SPX_2026-09-01.csv.gz", "rt") as f:
+        assert f.read().splitlines()[1].split(",")[:2] == ["100", "A"]
+
 def test_lock_held_by_a_dead_process_is_taken_over(tmp_path):
     p = str(tmp_path / "x.lock")
     open(p, "w").write("999999")                    # no such process (a killed app copy)
