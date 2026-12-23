@@ -48,7 +48,7 @@ TAG_CATEGORY = {'FOMC': 'fomc', 'CPI': 'cpi', 'JOBS REPORT': 'jobs', 'MONTHLY OP
 
 _lock = threading.Lock()
 _notes_lock = threading.Lock()  # one request at a time reads, merges and replaces the notes file
-_events = {'sig': None, 'red': {}, 'holidays': set()}
+_events = {'sig': None, 'red': {}, 'holidays': set(), 'early': {}}
 _snaps: dict = {}           # session file -> ((size, mtime), what positioning needs of its last snapshot: _file_part)
 _sides: dict = {}           # chain file -> ((size, mtime), {(expiry, strike, 'c'|'p'): [bought, sold, between]})
 _ohlc: dict = {}            # finished session -> SPX open / high / low / close
@@ -71,17 +71,34 @@ def _load_events(path: str = EVENTS_CSV) -> dict:
     with _lock:
         if _events['sig'] == sig:
             return _events
-    red, holidays = {}, set()
+    red, holidays, early = {}, set(), {}
     with open(path, encoding='utf-8', newline='') as f:
         for row in csv.DictReader(f):
             if row.get('category') == 'holiday':
                 holidays.add(row['date'])
+            elif row.get('category') == 'early_close' and row.get('time_et'):
+                early[row['date']] = row['time_et']
             t = _tag(row)
             if t and t not in red.get(row['date'], []):
                 red.setdefault(row['date'], []).append(t)
     with _lock:
-        _events.update(sig=sig, red=red, holidays=holidays)
+        _events.update(sig=sig, red=red, holidays=holidays, early=early)
     return _events
+
+
+def options_close(day: str, path: str = EVENTS_CSV) -> str:
+    """'HH:MM' ET when SPX options stop trading on `day`: 16:00, or 15 minutes after the
+    stock market's early close (13:00 -> 13:15) on the calendar's early-close days. Without
+    the calendar, 16:00."""
+    try:
+        t = _load_events(path)['early'].get(day)
+    except (OSError, ValueError, KeyError):
+        t = None
+    if not t:
+        return '16:00'
+    h, m = map(int, t.split(':')[:2])
+    m += 15
+    return f'{h + m // 60:02d}:{m % 60:02d}'
 
 
 def red_days(path: str = EVENTS_CSV) -> dict:

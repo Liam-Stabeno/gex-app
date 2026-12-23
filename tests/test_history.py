@@ -106,7 +106,7 @@ def test_a_history_step_cut_off_is_retried_once(tmp_path, monkeypatch):
     assert background._history_done("2026-11-12") == set(), "and so are days"
 
 
-def run_history_loop(monkeypatch, tmp_path, clock, lock_ok=True, bars=True):
+def run_history_loop(monkeypatch, tmp_path, clock, lock_ok=True, bars=True, catch_up=False):
     """One pass of option_history_loop at `clock` (ET), with Schwab and the lock faked.
     Returns what it pulled, as [(contract symbols, start ms)]."""
     import types
@@ -146,9 +146,17 @@ def run_history_loop(monkeypatch, tmp_path, clock, lock_ok=True, bars=True):
                         [("SPXW  C7600", clock.date().isoformat(), 7600.0, "call")])
     monkeypatch.setattr(oh, "all_listed_contracts", lambda *a, **k: ([("SPXW  C7700", "2026-11-12", 7700.0, "call", "W")], 7600.0))
     monkeypatch.setattr(oh, "fetch_bars", lambda *a, **k: [1] if bars else [])
-    monkeypatch.setattr(oh, "pull", lambda contracts, a, b, **k: pulled.append(([c[0] for c in contracts], a)) or {"bars": 1})
+
+    def pull(contracts, start_ms, end_ms, on_saved=None, **k):
+        pulled.append(([c[0] for c in contracts], start_ms))
+        if on_saved:
+            on_saved([c[0] for c in contracts])
+        return {"bars": 1}
+    monkeypatch.setattr(oh, "pull", pull)
     import market_history
     monkeypatch.setattr(market_history, "refresh_recent", lambda *a, **k: {})
+    if not catch_up:
+        monkeypatch.setattr(background, "_catch_up_day", lambda now: None)
     try:
         background.option_history_loop()
     except Stop:
@@ -328,3 +336,89 @@ def test_listing_survives_a_timeout(monkeypatch):
     c, spot = oh.all_listed_contracts(10.0, pause=0)
     assert [x[0] for x in c] == ["D7800"] and spot == 7800.0
     assert seen.count("2026-11-20") == 3 and seen.count("2026-12-18") == 2
+
+
+def test_zero_dte_pull_windows_follow_the_options_close():
+    import background
+    assert background.zero_dte_windows("16:00") == ("15:52", "15:59", "16:01", "16:15"), "the usual close"
+    assert background.zero_dte_windows("13:15") == ("13:07", "13:14", "13:16", "13:30"), "an early close"
+
+
+def test_an_evening_pull_goes_on_where_it_was_cut_off(tmp_path, monkeypatch):
+    """12/18, 12/21 and 12/22: the app was closed 1-1.5 h into the pass, and it started over or never ran again."""
+    from datetime import date
+    day = date(2026, 12, 22)
+    todo = [(f"S{i}", "2027-01-15", 7300.0 + i, "call") for i in range(5)]
+    asked = []
+
+    class Closed(BaseException):
+        pass
+
+    def fetch(sym, *a, **k):
+        asked.append(sym)
+        if len(asked) == 4:
+            raise Closed                                    # the app is closed during the 4th request
+        return []
+    monkeypatch.setattr(oh, "fetch_bars", fetch)
+    monkeypatch.setattr(oh, "get_access_token", lambda *a, **k: "t")
+    real = oh.pull
+    monkeypatch.setattr(oh, "pull", lambda *a, **k: real(*a, **{**k, "log_every": 2}))
+    try:
+        oh.pull_rest(day, todo, 1, rate=0, data_dir=str(tmp_path))
+    except Closed:
+        pass
+    left = oh.load_rest(day, str(tmp_path))
+    assert [c[0] for c in left] == ["S2", "S3", "S4"], "what was saved is crossed off, the rest kept"
+    _, finished = oh.pull_rest(day, left, 1, rate=0, data_dir=str(tmp_path))
+    assert finished and oh.load_rest(day, str(tmp_path)) == []
+    _, finished = oh.pull_rest(day, todo, 1, rate=0, stop_at=1.0, data_dir=str(tmp_path))
+    assert not finished and len(oh.load_rest(day, str(tmp_path))) == 5, "past the deadline: nothing asked, all kept"
+    assert oh.load_rest(date(2026, 12, 21), str(tmp_path)) is None, "no list was ever made"
+
+
+def test_which_evening_pass_is_caught_up_and_when(tmp_path, monkeypatch):
+    import background
+    from datetime import date, datetime
+    monkeypatch.setattr(background, "_DATA_DIR", str(tmp_path))
+    et = lambda d, h, m=0: datetime(2026, 12, d, h, m, tzinfo=background._ET)
+    for d in (15, 16, 17, 18, 21):
+        background._history_mark(f"2026-12-{d}", "rest:done")
+    background._history_mark("2026-12-22", "rest")                                    # cut off
+    assert background._catch_up_day(et(23, 6, 46)) == date(2026, 12, 22), "the next morning"
+    assert background._catch_up_day(et(23, 8, 55)) is None and background._catch_up_day(et(23, 12)) is None, "not in the session"
+    assert background._catch_up_day(et(23, 18)) is None, "that day's own pass first"
+    background._history_mark("2026-12-23", "rest:done")
+    assert background._catch_up_day(et(23, 20)) == date(2026, 12, 22)
+    background._history_mark("2026-12-22", "rest:done")
+    assert background._catch_up_day(et(24, 7)) is None, "nothing unfinished"
+    assert background._catch_up_day(et(25, 12)) == date(2026, 12, 24), "a holiday: any time"
+    assert background._next_session_9am(et(24, 19)) == et(28, 9).timestamp(), "Christmas and the weekend skipped"
+
+
+def test_the_loop_finishes_yesterdays_pass_in_the_morning(monkeypatch, tmp_path):
+    import background
+    from datetime import date, datetime
+    monkeypatch.setattr(background, "_DATA_DIR", str(tmp_path))
+    background._history_start("2026-11-10", "rest")
+    for d in ("2026-11-09", "2026-11-06", "2026-11-05", "2026-11-04"):
+        background._history_mark(d, "rest:done")
+    oh.save_rest(date(2026, 11, 10), [("GONE", "2026-11-10", 1.0, "call"), ("LEFT", "2026-11-12", 2.0, "put")], str(tmp_path))
+    clock = datetime(2026, 11, 11, 7, 0, tzinfo=background._ET)
+    pulled = run_history_loop(monkeypatch, tmp_path, clock, catch_up=True)
+    assert pulled == [(["LEFT"], oh.day_range_ms(date(2026, 11, 10))[0])], "only what was left, for that day"
+    assert {"prices:done", "rest:done"} <= background._history_done("2026-11-10")
+    assert run_history_loop(monkeypatch, tmp_path, clock, catch_up=True) == [], "finished: not again"
+
+
+def test_missed_contracts_leaves_out_what_is_saved_or_never_traded(tmp_path, monkeypatch):
+    from datetime import date
+    sym = lambda exp, k: f"SPXW  {exp}C{k * 1000:08d}"
+    listed = [(sym(e.replace("-", "")[2:], k), e, float(k), "call", "W") for e, k in
+              (("2026-12-28", 7300), ("2026-12-28", 7310), ("2026-12-28", 7320), ("2027-03-19", 7300))]
+    monkeypatch.setattr(oh, "all_listed_contracts", lambda *a, **k: (listed, 7300.0))
+    (tmp_path / "option_chain_SPX_2026-12-22.csv").write_text(
+        "root,expiry,strike,side,volume\nSPXW,2026-12-28,7300,call,4\nSPXW,2026-12-28,7310,call,0\n"
+        "SPXW,2026-12-28,7320,call,9\n", encoding="utf-8")
+    oh.save_bars({"2026-12-22": [[100, listed[2][0], "2026-12-28", 7320.0, "call", 1, 1, 1, 1, 9]]}, str(tmp_path))
+    assert [c[1:3] for c in oh.missed_contracts(date(2026, 12, 22), str(tmp_path))] == \
+        [("2026-12-28", 7300.0), ("2027-03-19", 7300.0)], "traded, or past the chain's reach"

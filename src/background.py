@@ -270,35 +270,107 @@ def _history_start(day: str, step: str):
     _history_mark(day, f'{step}:retry' if step in _history_done(day) else step)
 
 
+def zero_dte_windows(close_hm: str) -> tuple:
+    """(before from, before to, after from, after to) 'HH:MM' for the 0DTE bar pulls around
+    an options close: 8 to 1 minutes before it, then 1 to 15 minutes after (16:00 -> 15:52,
+    15:59, 16:01, 16:15; the 13:15 close of an early-close day -> 13:07, 13:14, 13:16, 13:30)."""
+    h, m = map(int, close_hm.split(':'))
+    c = h * 60 + m
+    return tuple(f'{x // 60:02d}:{x % 60:02d}' for x in (c - 8, c - 1, c + 1, c + 15))
+
+
+CATCH_UP_SESSIONS = 5              # how far back an unfinished evening pass is still finished
+
+
+def _is_session(day) -> bool:
+    import key_dates
+    return key_dates.session_on_or_after(day) == day
+
+
+def _catch_up_day(now: datetime):
+    """The latest recent session whose 17:15 pass never finished, when there is time to finish
+    it: before 8:55 on a session day or after that day's own pass, any time on other days."""
+    today = now.date()
+    if _is_session(today) and now.strftime('%H:%M') >= '08:55' and 'rest:done' not in _history_done(today.isoformat()):
+        return None
+    back = [today - timedelta(days=i) for i in range(1, 15)]
+    for d in [d for d in back if _is_session(d)][:CATCH_UP_SESSIONS]:
+        if 'rest:done' not in _history_done(d.isoformat()):
+            return d
+    return None
+
+
+def _next_session_9am(now: datetime) -> float:
+    at = now.replace(hour=9, minute=0, second=0, microsecond=0)
+    while at <= now or not _is_session(at.date()):
+        at += timedelta(days=1)
+    return at.timestamp()
+
+
+def _refresh_prices(day: str, **kw):
+    """The price-history refresh for `day`, once. It takes 3 minutes, so it goes before the
+    option bars: after them it was lost each evening the app was closed during that pass."""
+    import market_history
+    if 'prices:done' in _history_done(day):
+        return
+    try:
+        print(f'[history] price history: {market_history.refresh_recent(**kw)}')
+        _history_mark(day, 'prices:done')
+    except Exception as e:          # the option bars still go ahead
+        print(f'[history] price history failed: {e}')
+
+
+def _finish_evening_pass(day, now: datetime) -> bool:
+    """Finish an earlier session's 17:15 pass, by 9:00 of the next session. True when done."""
+    import option_history as oh
+    _refresh_prices(day.isoformat(), days=(now.date() - day).days + 2)
+    with oh.history_lock(wait=60) as lock:
+        if not lock.ok:
+            return False
+        todo = oh.load_rest(day, _DATA_DIR)
+        if todo is None:
+            todo = oh.missed_contracts(day, _DATA_DIR)
+        todo = [c for c in todo if c[1] >= now.date().isoformat()]      # expired ones are gone
+        print(f'[history] finishing the {day} evening pass: {len(todo)} contracts left')
+        s, finished = oh.pull_rest(day, todo, oh.day_range_ms(day)[1], stop_at=_next_session_9am(now), data_dir=_DATA_DIR)
+        print(f'[history] later-expiration bars for {day}: {s}')
+        if finished:
+            _history_mark(day.isoformat(), 'rest:done')
+        return finished
+
+
 def option_history_loop():
     """Save Schwab's 1-minute trade bars for SPX option contracts while Schwab still has
-    them (option_history.py): today's 0DTE at 15:52 (contracts vanish at expiry), again
-    at 16:01 if still served, then at 17:15 every later-expiration contract within
-    +-10% (all listed expirations) that traded today, and the latest SPX / ES / VIX / internals history at
-    every interval (market_history.refresh_recent). Weekdays only."""
-    import market_history
+    them (option_history.py): today's 0DTE 8 minutes before the options close (contracts
+    vanish at expiry; 15:52, or 13:07 on an early-close day), again just after the close
+    if still served, then at 17:15 every later-expiration contract within
+    +-10% (all listed expirations) that traded today, after the latest SPX / ES / VIX / internals
+    history at every interval (market_history.refresh_recent). Session days only. An evening
+    pass cut off (the app closed) goes on where it stopped at the next start: _catch_up_day."""
+    import key_dates
     import option_history as oh
-    zero = []
+    zero, retry_at = [], 0.0
     while True:
         time.sleep(30)
         now = datetime.now(_ET)
-        if now.weekday() >= 5:
-            continue
         d, hm, today = now.date(), now.strftime('%H:%M'), now.date().isoformat()
-        done = _history_done(today)
+        done, session = _history_done(today), _is_session(d)
+        close = key_dates.options_close(today)
+        pre_from, pre_to, fin_from, fin_to = zero_dte_windows(close)
         try:
-            if '15:52' <= hm < '15:59' and _history_pending(done, '0dte'):
+            if session and pre_from <= hm < pre_to and _history_pending(done, '0dte'):
                 _history_start(today, '0dte')
                 chain = fetch_option_chain('$SPX', get_access_token(), strike_count=150)
                 spot = chain.get('underlyingPrice') or current_spot()
                 zero = oh.contracts_from_chain(chain, spot, spot * 0.05, expiries={today})
                 with oh.history_lock(wait=300) as lock:
                     if lock.ok and zero:
-                        stop = now.replace(hour=15, minute=59, second=50).timestamp()
+                        ch, cm = map(int, pre_to.split(':'))
+                        stop = now.replace(hour=ch, minute=cm, second=50).timestamp()
                         s = oh.pull(zero, oh.day_range_ms(d)[0], int(time.time() * 1000), rate=1.6, stop_at=stop)
                         print(f'[history] 0DTE bars before expiry: {s}')
                         _history_mark(today, '0dte:done')
-            elif '16:01' <= hm < '16:15' and _history_pending(done, '0dte_final'):
+            elif session and fin_from <= hm < fin_to and _history_pending(done, '0dte_final'):
                 _history_start(today, '0dte_final')
                 if not zero:        # the app restarted since 15:52: the list went with the old process
                     chain = fetch_option_chain('$SPX', get_access_token(), strike_count=150)
@@ -312,21 +384,26 @@ def option_history_loop():
                             s = oh.pull(zero, int((time.time() - 1200) * 1000), int(time.time() * 1000), rate=1.6)
                             print(f'[history] 0DTE bars after the close: {s}')
                             _history_mark(today, '0dte_final:done')
-            elif hm >= '17:15' and _history_pending(done, 'rest'):
+            elif session and hm >= '17:15' and 'rest:done' not in done and (
+                    _history_pending(done, 'rest') or oh.load_rest(d, _DATA_DIR) is not None):
                 _history_start(today, 'rest')
+                _refresh_prices(today)
                 # every listed expiration within +-10% that traded today (+-300 pts / 30 days
                 # missed far strikes and the December / LEAPS contracts)
-                listed, _ = oh.all_listed_contracts(10.0, traded_only=True)
-                rest = [c[:4] for c in listed if c[1] > today]
-                pulled = False
+                rest = oh.load_rest(d, _DATA_DIR)
+                if rest is None:
+                    listed, _ = oh.all_listed_contracts(10.0, traded_only=True)
+                    rest = [c[:4] for c in listed if c[1] > today]
+                    oh.save_rest(d, rest, _DATA_DIR)
                 with oh.history_lock(wait=1800) as lock:
                     if lock.ok:
-                        s = oh.pull(rest, oh.day_range_ms(d)[0], int(time.time() * 1000), rate=1.0)
+                        s, _ = oh.pull_rest(d, rest, int(time.time() * 1000), data_dir=_DATA_DIR)
                         print(f'[history] later-expiration bars for today: {s}')
-                        pulled = True
-                print(f'[history] price history: {market_history.refresh_recent()}')
-                if pulled:
-                    _history_mark(today, 'rest:done')
+                        _history_mark(today, 'rest:done')
+            elif time.time() >= retry_at and (missed := _catch_up_day(now)):
+                retry_at = time.time() + 600            # a failure waits; a finished day doesn't
+                if _finish_evening_pass(missed, now):
+                    retry_at = 0.0
         except Exception as e:      # never kill the thread
             print(f'[history] failed: {e}')
 

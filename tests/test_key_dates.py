@@ -21,6 +21,7 @@ CSV = """date,time_et,event,category,importance,source
 2026-11-18,09:30,VIX expiration,vix_exp,medium,computed
 2026-11-20,,Monthly option expiration,opex,medium,computed
 2026-11-26,,Market closed: Thanksgiving,holiday,high,nyse
+2026-11-27,13:00,Early close 1:00 PM (options 1:15): Day after Thanksgiving,early_close,high,nyse
 2026-12-18,,Quarterly expiration (quad witching),opex,high,computed
 2026-12-31,,Quarter end,period_end,medium,computed
 2026-12-31,08:30,CPI,cpi,high,bls
@@ -66,6 +67,13 @@ def test_session_on_or_after(cal, tmp_path):
     missing = str(tmp_path / "gone.csv")
     assert kd.session_on_or_after(date(2026, 11, 26), missing) == date(2026, 11, 26), "no calendar: weekends only"
     assert kd.session_on_or_after(date(2026, 11, 28), missing) == date(2026, 11, 30)
+
+
+def test_options_close(cal, tmp_path):
+    assert kd.options_close("2026-11-27", cal) == "13:15", "early close: options 15 minutes after stocks"
+    assert kd.options_close("2026-11-25", cal) == "16:00"
+    assert kd.options_close("2026-11-27", str(tmp_path / "gone.csv")) == "16:00", "no calendar: the usual close"
+    assert kd.session_on_or_after(date(2026, 11, 27), cal) == date(2026, 11, 27), "an early close is a session"
 
 
 def _snap(ts, spot, rows, exps):

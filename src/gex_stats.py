@@ -623,8 +623,12 @@ def archive_old_files(sym: str = 'SPX', today=None, data_dir: str = _DATA_DIR) -
             if n != os.path.getsize(path):
                 os.remove(tmp)
                 continue
-            os.replace(tmp, gz)
-            os.remove(path)
+            try:
+                os.replace(tmp, gz)
+                os.remove(path)
+            except OSError as e:        # open in another program: the next pass redoes this one file
+                print(f'[daily] {os.path.basename(path)} not archived yet: {e.strerror}')
+                continue
             done.append(os.path.basename(gz))
     return done
 

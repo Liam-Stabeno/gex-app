@@ -98,12 +98,12 @@ def backfill(symbols=None, pause: float = 1.0) -> dict:
     return res
 
 
-def refresh_recent(symbols=None, pause: float = 1.0) -> dict:
+def refresh_recent(symbols=None, pause: float = 1.0, days: int = 4) -> dict:
     """After the close: the last few days at every interval (1-minute only for symbols
     the app doesn't already record)."""
     token, res = get_access_token(), {}
     for s in symbols or SYMBOLS:
-        res[s] = pull_symbol(s, token, minute_days=4, five_min_days=4, daily_years=1)
+        res[s] = pull_symbol(s, token, minute_days=days, five_min_days=days, daily_years=1)
         time.sleep(pause)
     return res
 

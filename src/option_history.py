@@ -13,6 +13,7 @@ Schwab's ~120 requests/minute; a 429 pauses a minute and retries.
 """
 import csv
 import gzip
+import json
 import os
 import time
 from datetime import date, datetime
@@ -305,6 +306,66 @@ class history_lock:
                 os.remove(self.path)
             except OSError:
                 pass
+
+
+def _rest_path(day: date, data_dir: str | None = None) -> str:
+    return os.path.join(data_dir or DATA_DIR, f'history_rest_{day.isoformat()}.json')
+
+
+def load_rest(day: date, data_dir: str | None = None) -> list | None:
+    """Contracts the day's evening pass still has to ask for, or None if it never made its list."""
+    try:
+        with open(_rest_path(day, data_dir)) as f:
+            return [tuple(c) for c in json.load(f)]
+    except (OSError, ValueError):
+        return None
+
+
+def save_rest(day: date, contracts: list, data_dir: str | None = None):
+    p = _rest_path(day, data_dir)
+    with open(p + '.tmp', 'w') as f:
+        json.dump(contracts, f)
+    os.replace(p + '.tmp', p)
+
+
+def pull_rest(day: date, contracts: list, end_ms: int, rate: float = 1.5, stop_at: float | None = None,
+              data_dir: str | None = None) -> tuple:
+    """Pull `day`'s bars for `contracts`, crossing each off the list on disk as it is saved,
+    so an app closed part way goes on from there. (stats, True unless stop_at cut it short)."""
+    left = {c[0]: c for c in contracts}
+    save_rest(day, list(left.values()), data_dir)
+
+    def saved(symbols):
+        for s in symbols:
+            left.pop(s, None)
+        save_rest(day, list(left.values()), data_dir)
+
+    stats = pull(contracts, day_range_ms(day)[0], end_ms, rate=rate, stop_at=stop_at,
+                 data_dir=data_dir, on_saved=saved)
+    return stats, not (stop_at and left and time.time() >= stop_at)
+
+
+def _day_rows(prefix: str, day: date, data_dir: str | None = None):
+    """Rows of a day file, gzipped part first, then the plain one."""
+    for ext in ('.csv.gz', '.csv'):
+        p = os.path.join(data_dir or DATA_DIR, f'{prefix}_{day.isoformat()}{ext}')
+        if os.path.exists(p):
+            with (gzip.open(p, 'rt', newline='') if ext.endswith('.gz') else open(p, newline='')) as f:
+                yield from csv.DictReader(f)
+
+
+def missed_contracts(day: date, data_dir: str | None = None) -> list:
+    """The list for a finished day whose evening pass never made one (the app was closed at
+    17:15): still listed within 10% of spot, not in the day's bar file, and not shown with no
+    volume all day by the app's minute chain. Contracts that chain doesn't reach are asked for."""
+    have = {r['symbol'] for r in _day_rows('option_trade_bars_SPX', day, data_dir)}
+    vol = {}
+    for r in _day_rows('option_chain_SPX', day, data_dir):
+        k = (r['root'], r['expiry'], float(r['strike']), r['side'])
+        vol[k] = max(vol.get(k, 0.0), float(r['volume'] or 0))
+    listed, _ = all_listed_contracts(10.0)
+    return [c[:4] for c in listed if c[1] > day.isoformat() and c[0] not in have
+            and vol.get((c[0][:6].strip(), *c[1:4]), 1) > 0]
 
 
 def day_range_ms(day: date) -> tuple:
