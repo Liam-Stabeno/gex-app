@@ -4,12 +4,17 @@ cards can grade every day with ticks: the same trades and classification, from t
 option_ticks (tick_flow_test.trades), in the file delta_flow.py saves. A day that has a file
 is left alone.
 
-Run:  python tools/rebuild_delta_flow.py      (the .venv)
+Run:  python tools/rebuild_delta_flow.py                     (the .venv)
+      python tools/rebuild_delta_flow.py --gex 2026-12-29    0DTE GEX flow into a day's file that
+            has none or only part of it; its other series are kept as recorded. Not while the
+            app is still recording that day (until 16:15 ET), and restart it after: it holds
+            today's series in memory.
 """
 import glob
 import json
 import os
 import sys
+from datetime import datetime
 
 ROOT = r'C:\Productivity\TradingApp'
 sys.path.insert(0, ROOT + r'\src')
@@ -31,6 +36,9 @@ def series(tr, day: str) -> dict:
                       ('0dte_call', tr['call'] & tr['odte']), ('0dte_put', ~tr['call'] & tr['odte'])):
         cum = delta[pick].groupby(tr['minute'][pick]).sum().sort_index().cumsum()
         out[key] = [{'time': int(t), 'value': float(v)} for t, v in cum.items()]
+    gex = -(tr['s'] * tr['dv'] * tr['gamma'] * 100 * tr['spot'])[tr['odte'] & (tr['gamma'] > 0)]
+    cum = gex.groupby(tr['minute'][gex.index]).sum().sort_index().cumsum()
+    out['0dte_gex'] = [{'time': int(t), 'value': float(v)} for t, v in cum.items()]
     return out
 
 
@@ -42,7 +50,24 @@ def rebuild(day: str, path: str):
     os.replace(path + '.tmp', path)
 
 
+def add_gex(day: str, path: str):
+    with open(path) as f:
+        saved = json.load(f)
+    pts = series(tf.trades(day), day)['0dte_gex']
+    saved['points']['0dte_gex'] = pts
+    saved['cum']['0dte_gex'] = pts[-1]['value'] if pts else 0.0
+    with open(path + '.tmp', 'w') as f:
+        json.dump(saved, f)
+    os.replace(path + '.tmp', path)
+    print(f'{day}: 0DTE GEX flow for {len(pts)} minutes, {saved["cum"]["0dte_gex"] / 1e6:+.1f}M per point')
+
+
 def main():
+    if sys.argv[1:2] == ['--gex']:
+        day, now = sys.argv[2], datetime.now(D.ET)
+        if day == now.date().isoformat() and D._in_session(now):
+            sys.exit('still recording today: run this after 16:15 ET')
+        return add_gex(day, D._path(day))
     days = sorted(os.path.basename(f)[17:27] for f in glob.glob(os.path.join(ROOT, 'data', 'option_ticks_SPX_2026-*.csv.gz')))
     for day in days:
         path = D._path(day)

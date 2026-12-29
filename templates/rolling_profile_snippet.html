@@ -5,13 +5,17 @@
      Adds its own "ROLLING PROFILE" section right after #gex-grid.
 
      Four charts side by side on one strike scale. Each has its own time frame
-     (defaults 3 min · 15 min · 30 min · Session) and its own Volume / Flow GEX / Bought-Sold switch.
+     (defaults 3 min · 15 min · 30 min · Session) and its own Volume / Flow GEX / Bought-Sold / Total switch.
      Volume   = 0DTE contracts traded per strike in the window.
      Flow GEX = that volume × gamma × 100 × spot: the gamma that changed hands at each
                 strike. Volume can't tell opening from closing trades, so this shows where
                 gamma is trading now, not the open-interest GEX in the panels above.
      Bought / Sold = contracts bought minus sold per strike, each trade judged by whether it hit
                 the ask or the bid (src/delta_flow.py). Right of zero: net bought; left: net sold.
+     Total    = every strike added into one number, over the day: a bar per time frame (Session: the
+                running total since the open), SPX above. Direction = $ of delta customers bought
+                (calls bought, puts sold: up); GEX = gamma they sold to dealers (up) or bought (down).
+                From /api/delta_flow/0dte and /api/price.
 ═══════════════════════════════════════════════════════════════════════ -->
 <style>
   .rp-grid { grid-template-columns: 1fr; }
@@ -47,6 +51,7 @@
   .rp-col + .rp-col { border-left: 1px solid #1e1e2e; padding-left: 10px; }
   .rp-col-head { display: flex; justify-content: space-between; align-items: center;
                  flex-wrap: wrap; gap: 6px; cursor: zoom-in; }
+  .rp-kind button.active { background: #2a2a3a; color: #fff; }
   .rp-col-sub { display: flex; justify-content: space-between; gap: 6px; font-size: 11px;
                 margin: 4px 0 2px; white-space: nowrap; }
   .rp-col-tot { color: #b0b0c0; overflow: hidden; text-overflow: ellipsis; }
@@ -54,6 +59,8 @@
   .rp-col-span.rp-warn { color: #ffb300; }
   .rp-c { color: #00e676; }
   .rp-p { color: #ff5252; }
+  .rp-gs { color: #4aa3ff; }
+  .rp-gb { color: #ff9a4a; }
   .rp-canvas-wrap { position: relative; flex: 1; min-height: 200px; }
   .rp-empty {
     position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -86,7 +93,15 @@
   const RP_KEY        = RP_SOLO ? `-solo${RP_ARGS.get('inst') || 1}` : '';   // its saved settings' key
   const RP_COLS       = RP_SOLO ? [[RP_ARGS.get('w') || '180', RP_ARGS.get('m') || 'vol']]
                                 : [['180', 'vol'], ['900', 'vol'], ['1800', 'vol'], ['session', 'vol']];   // defaults
-  const RP_MODES      = [['vol', 'Volume'], ['gex', 'Flow GEX'], ['side', 'Bought / Sold']];
+  const RP_MODES      = [['vol', 'Volume'], ['gex', 'Flow GEX'], ['side', 'Bought / Sold'], ['total', 'Total']];
+  const RP_KINDS      = [['dir', 'Direction'], ['gex', 'GEX']];     // what Total adds up
+  const RP_TOTAL_BARS = 78;     // the most bars Total draws: the whole session at 5 min
+  // up / down: the header's words, the guide in the chart, and the colors (GEX flow has no direction in it)
+  const RP_TOTAL_STYLE = {
+    dir: { up: ['Bullish', 'BULLISH ▴', '#00e676', 'rp-c'], down: ['Bearish', 'BEARISH ▾', '#ff5252', 'rp-p'] },
+    gex: { up: ['Options sold', 'OPTIONS SOLD ▴ steadies price', '#4aa3ff', 'rp-gs'],
+           down: ['Options bought', 'OPTIONS BOUGHT ▾ speeds it up', '#ff9a4a', 'rp-gb'] },
+  };
   const isMode        = m => RP_MODES.some(([k]) => k === m);
 
   const load = (k, dflt) => { try { return localStorage.getItem(k) ?? dflt; } catch (_) { return dflt; } };
@@ -98,7 +113,8 @@
     try { saved = JSON.parse(load('rpCols' + RP_KEY, 'null')); } catch (_) {}
     return RP_COLS.map(([w, m], i) => {
       const s = (Array.isArray(saved) && saved[i]) || {};
-      return { w: RP_WINDOWS.some(([k]) => k === s.w) ? s.w : w, m: isMode(s.m) ? s.m : isMode(m) ? m : 'vol' };
+      return { w: RP_WINDOWS.some(([k]) => k === s.w) ? s.w : w, m: isMode(s.m) ? s.m : isMode(m) ? m : 'vol',
+               ...(s.k === 'gex' ? { k: 'gex' } : {}) };
     });
   }
 
@@ -107,6 +123,7 @@
   let rpSpot   = null;
   let rpLast   = null;          // last API response, for re-render on slider / mode / reset
   let rpView   = null;          // [lo, hi] after a zoom or pan, shared by every chart; null = follow spot
+  let rpFlow   = null;          // Total: { call, put, gex, price } for today, fetched while a chart shows it
   let rpModal  = null;          // { col, chart } for the full-screen copy, while open
   const rpCharts = [];          // column -> Chart
 
@@ -125,8 +142,10 @@
   const windowLabel = w => (RP_WINDOWS.find(([k]) => k === w) || [0, ''])[1];
   const modeLabel   = m => (RP_MODES.find(([k]) => k === m) || [0, ''])[1].toUpperCase();
   const modalOpen   = () => rpModal && typeof modalCJSChart !== 'undefined' && modalCJSChart === rpModal.chart;
-  const allCharts   = () => [...rpCharts, ...(modalOpen() ? [rpModal.chart] : [])];
+  const allCharts   = () => [...rpCharts, ...(modalOpen() ? [rpModal.chart] : [])].filter(c => c && !c._rpTotal);   // on the strike scale
   const fetchUrl    = () => `/api/rolling_profile/${RP_SYMBOL}?windows=${[...new Set(rpCols.map(c => c.w))].join(',')}`;
+
+  const RP_SOLO_HINT = 'scroll to zoom · drag to pan · double-click the chart to reset';
 
   // ── Panel ──────────────────────────────────────────────────────────
   function createRollingProfileDiv() {
@@ -137,15 +156,18 @@
       const opts = RP_WINDOWS.map(([k, l]) => `<option value="${k}"${k === c.w ? ' selected' : ''}>${l}</option>`).join('');
       const modes = RP_MODES.map(([m, l]) =>
         `<button type="button" id="rp-mode-${i}-${m}"${m === c.m ? ' class="active"' : ''}>${l}</button>`).join('');
+      const kinds = RP_KINDS.map(([k, l]) =>
+        `<button type="button" id="rp-kind-${i}-${k}"${k === (c.k || 'dir') ? ' class="active"' : ''}>${l}</button>`).join('');
       return `
         <div class="rp-col">
           <div class="rp-col-head" id="rp-head-${i}" title="Double-click to expand">
             <select id="rp-win-${i}" class="rp-select" title="Time frame">${opts}</select>
-            <div class="rp-mode" title="Volume: contracts traded. Flow GEX: volume × gamma × 100 × spot — where gamma is changing hands (can't tell opening from closing trades). Bought / Sold: contracts bought minus sold, by whether each trade hit the ask or the bid. It shows who is pushing now; it hasn't predicted the next move.">${modes}</div>
+            <div class="rp-mode" title="Volume: contracts traded. Flow GEX: volume × gamma × 100 × spot — where gamma is changing hands (can't tell opening from closing trades). Bought / Sold: contracts bought minus sold, by whether each trade hit the ask or the bid. It shows who is pushing now; it hasn't predicted the next move. Total: every strike added into one bar per time frame, through the day.">${modes}</div>
+            <div class="rp-mode rp-kind" id="rp-kind-${i}"${c.m === 'total' ? '' : ' style="display:none"'} title="Direction: $ of SPX delta customers bought (calls bought, puts sold) or sold (calls sold, puts bought). It moves with price but hasn't predicted the next move. GEX: gamma customers sold to dealers (up, steadier price) or bought from them (down, faster price), calls and puts alike: it doesn't say which way.">${kinds}</div>
           </div>
           <div class="rp-col-sub">
-            <span class="rp-col-tot"><span class="rp-c">C <b id="rp-ctot-${i}">—</b></span>
-              <span class="rp-p">P <b id="rp-ptot-${i}">—</b></span> <b id="rp-net-${i}"></b></span>
+            <span class="rp-col-tot"><span id="rp-cp-${i}"><span class="rp-c">C <b id="rp-ctot-${i}">—</b></span>
+              <span class="rp-p">P <b id="rp-ptot-${i}">—</b></span></span> <b id="rp-net-${i}"></b></span>
             <span class="rp-col-span" id="rp-span-${i}"></span>
           </div>
           <div class="rp-canvas-wrap">
@@ -163,12 +185,12 @@
       </div>
       <div class="rp-meta">
         <span id="rp-updated">—</span>
-        <label class="rp-range" title="Strikes shown each side of spot">
+        <label class="rp-range" id="rp-range-box" title="Strikes shown each side of spot">
           Range <input type="range" id="rp-range" min="${RP_RANGE_MIN}" max="${RP_RANGE_MAX}" step="25" value="${rpRange}">
           <span class="rp-range-val" id="rp-range-val">±${rpRange}</span>
         </label>
       </div>
-      <div class="rp-hint">${RP_SOLO ? 'scroll to zoom · drag to pan · double-click the chart to reset'
+      <div class="rp-hint" id="rp-hint">${RP_SOLO ? RP_SOLO_HINT
         : "same strikes in every chart · scroll to zoom · drag to pan · double-click a chart to reset · double-click beside a chart's controls to expand"}</div>
       <div class="rp-row">${cols}</div>`;
 
@@ -177,6 +199,11 @@
       RP_MODES.forEach(([m]) => {
         const b = q(`#rp-mode-${i}-${m}`);
         b.addEventListener('click', () => setMode(i, m));
+        b.addEventListener('dblclick', e => e.stopPropagation());
+      });
+      RP_KINDS.forEach(([k]) => {
+        const b = q(`#rp-kind-${i}-${k}`);
+        b.addEventListener('click', () => setKind(i, k));
         b.addEventListener('dblclick', e => e.stopPropagation());
       });
       q(`#rp-win-${i}`).addEventListener('change', e => setWindow(i, e.target.value));
@@ -200,14 +227,23 @@
     rpCols[i].m = m;
     saveCols();
     RP_MODES.forEach(([k]) => { document.getElementById(`rp-mode-${i}-${k}`).className = k === m ? 'active' : ''; });
-    if (rpLast) renderColumn(i, (rpLast.windows || {})[rpCols[i].w]);
+    document.getElementById(`rp-kind-${i}`).style.display = m === 'total' ? '' : 'none';
+    if (rpLast || m === 'total') renderColumn(i, ((rpLast || {}).windows || {})[rpCols[i].w]);
+    if (m === 'total') fetchFlow();
+  }
+
+  function setKind(i, k) {
+    if (k === 'gex') rpCols[i].k = k; else delete rpCols[i].k;
+    saveCols();
+    RP_KINDS.forEach(([x]) => { document.getElementById(`rp-kind-${i}-${x}`).className = x === k ? 'active' : ''; });
+    renderColumn(i);
   }
 
   function setWindow(i, w) {
     rpCols[i].w = w;
     saveCols();
     const have = rpLast && (rpLast.windows || {})[w];
-    if (have) renderColumn(i, have);         // another chart already shows this window
+    if (have || rpCols[i].m === 'total') renderColumn(i, have);     // another chart already shows this window
     fetchRollingProfile();
   }
 
@@ -314,6 +350,160 @@
     });
   }
 
+  // ── Total: every strike in one number, over the day ────────────────
+  // What the bars mean, at the top and bottom of them, and a line at zero.
+  const rpTotalGuide = {
+    id: 'rpTotalGuide',
+    afterDatasetsDraw(chart) {
+      const st = RP_TOTAL_STYLE[chart._rpKind], y = chart.scales.y, c = chart.ctx;
+      if (!st || !chart.data.labels.length) return;
+      const { left, right } = chart.chartArea, zero = y.getPixelForValue(0);
+      c.save();
+      c.strokeStyle = '#6a6a80'; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(left, zero); c.lineTo(right, zero); c.stroke();
+      c.font = "10px 'Courier New', monospace"; c.textAlign = 'left'; c.fillStyle = '#9a9aac';
+      c.textBaseline = 'top';    if (y.max > 0) c.fillText(st.up[1], left + 4, y.top + 3);
+      c.textBaseline = 'bottom'; if (y.min < 0) c.fillText(st.down[1], left + 4, y.bottom - 3);
+      c.textBaseline = 'bottom'; c.textAlign = 'right';
+      c.fillStyle = 'rgba(18,18,28,0.8)'; c.fillRect(right - 24, chart.scales.yPx.bottom - 15, 22, 12);
+      c.fillStyle = '#c8c8d4'; c.fillText('SPX', right - 4, chart.scales.yPx.bottom - 4);
+      c.restore();
+    },
+  };
+
+  function makeTotalChart(canvas, big = false) {
+    const font = { family: "'Courier New', monospace", size: big ? 11 : 10 };
+    const chart = new Chart(canvas.getContext('2d'), {
+      type: 'bar',
+      data: { labels: [], datasets: [
+        { label: 'Flow', data: [], yAxisID: 'y', barPercentage: 0.85, categoryPercentage: 0.95 },
+        { type: 'line', label: 'SPX', data: [], yAxisID: 'yPx', borderColor: '#c8c8d4', borderWidth: 1.6,
+          pointRadius: 0, spanGaps: true },
+      ]},
+      options: {
+        animation: false,
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          x: { ticks: { color: '#a8a8b8', maxRotation: 0, autoSkip: true, autoSkipPadding: 14, font,
+                        callback(v) { return String(this.getLabelForValue(v)).replace(/ [AP]M$/, ''); } },
+               grid: { display: false } },
+          // two scales one above the other (never on top of each other): price, then the flow
+          yPx: { position: 'right', stack: 'rp', stackWeight: 1, weight: 0, beginAtZero: false, grace: '8%',
+                 // its lowest label would sit on the flow's highest
+                 ticks: { color: '#c8c8d4', maxTicksLimit: 4, font, callback: (v, n) => n ? Number(v).toFixed(0) : '' },
+                 grid: { color: '#1a1a2a' } },
+          y:   { position: 'right', stack: 'rp', stackWeight: 3, weight: 1, beginAtZero: true, grace: '8%',
+                 ticks: { color: '#c8c8d4', maxTicksLimit: 8, font, callback: v => v ? fmtSigned(v) : '0' },
+                 grid: { color: '#1a1a2a' } },
+        },
+        plugins: {
+          legend: { display: false },
+          tooltip: { callbacks: {
+            labelColor: item => {
+              const st = RP_TOTAL_STYLE[item.chart._rpKind], c = item.dataset.yAxisID === 'yPx' ? '#c8c8d4' : (item.raw >= 0 ? st.up : st.down)[2];
+              return { borderColor: c, backgroundColor: c };
+            },
+            title: items => items[0].dataset._bars[items[0].dataIndex].title,
+            label: item => {
+              if (item.dataset.yAxisID === 'yPx') return `SPX ${item.raw.toFixed(2)}`;
+              const b = item.dataset._bars[item.dataIndex], st = RP_TOTAL_STYLE[item.chart._rpKind];
+              const text = `${(b.v >= 0 ? st.up : st.down)[0]} ${fmtSigned(b.v)}`;
+              return item.chart._rpKind === 'dir' ? `${text} (calls ${fmtSigned(b.c)}, puts ${fmtSigned(b.p)})` : text;
+            },
+          } },
+        },
+      },
+      plugins: [rpTotalGuide],
+    });
+    chart._rpTotal = true;
+    return chart;
+  }
+
+  const etMinutes = t => {                    // minutes since midnight in New York
+    const [h, m] = new Date(t * 1000).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit' }).split(':');
+    return h * 60 + +m;
+  };
+  const clockAt = t => typeof fmtClock === 'function' ? fmtClock(t * 1000)
+    : new Date(t * 1000).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit' });
+
+  // Today's bars from the running totals: { bars: [{ t, v, c, p, px, title, open }], last, today }, or
+  // null with nothing recorded. `last` is the total over the time frame's latest minutes.
+  function totalSeries(kind, w) {
+    const parts = !rpFlow ? [] : kind === 'gex' ? [['v', rpFlow.gex || []]] : [['c', rpFlow.call || []], ['p', rpFlow.put || []]];
+    const first = Math.min(...parts.map(([, a]) => a.length ? a[0].time : Infinity));
+    if (!isFinite(first)) return null;
+    const unit = kind === 'gex' && typeof gexUnitMult === 'function' ? gexUnitMult(rpSpot) : 1;
+    const t0 = first - (etMinutes(first) - 570) * 60, end = Math.max(...parts.map(([, a]) => a.length ? a[a.length - 1].time : 0));
+    const session = w === 'session', size = session ? 60 : Number(w);
+    const n = Math.floor((end - t0) / size) + 1;
+    const bars = Array.from({ length: n }, (_, i) => ({ t: t0 + i * size, v: 0, c: 0, p: 0, px: null }));
+    let last = 0, today = 0;
+    parts.forEach(([key, pts]) => {
+      let prev = 0;
+      pts.forEach(({ time, value }) => {
+        const add = (value - prev) * unit, b = bars[Math.floor((time - t0) / size)];
+        prev = value;
+        if (!b) return;
+        if (key !== 'v') b[key] += add;
+        b.v += add; today += add;
+        if (time > end - size) last += add;
+      });
+    });
+    (rpFlow.price || []).forEach(c => { const b = c.time >= t0 && bars[Math.floor((c.time - t0) / size)]; if (b) b.px = c.close; });
+    if (session) bars.forEach((b, i) => { if (i) ['v', 'c', 'p'].forEach(k => { b[k] += bars[i - 1][k]; }); });
+    bars.forEach(b => {
+      b.title = session ? `${clockAt(b.t)} · since the open` : `${clockAt(b.t)} – ${clockAt(b.t + size)}`;
+      b.open = !session && Date.now() / 1000 < b.t + size;             // still filling
+    });
+    return { bars: session ? bars : bars.slice(-RP_TOTAL_BARS), last: session ? today : last, today };
+  }
+
+  function applyTotal(chart, s, kind, session) {
+    const st = RP_TOTAL_STYLE[kind], [flow, px] = chart.data.datasets, bars = s ? s.bars : [];
+    chart._rpKind = kind;
+    chart.data.labels = bars.map(b => clockAt(b.t));
+    flow.data = bars.map(b => b.v);
+    px.data   = bars.map(b => b.px);
+    flow._bars = px._bars = bars;
+    const color = v => (v >= 0 ? st.up : st.down)[2];
+    flow.type = session ? 'line' : 'bar';    // Session: the running total as one filled line
+    flow.pointRadius = 0;
+    flow.pointBackgroundColor = flow.pointHoverBackgroundColor = bars.map(b => color(b.v));
+    flow.borderWidth = session ? 1.6 : 0;
+    flow.fill = session ? { target: 'origin', above: st.up[2] + '2a', below: st.down[2] + '2a' } : false;
+    flow.segment = session ? { borderColor: c => color(c.p1.parsed.y) } : undefined;
+    // the bar still filling is faint
+    flow.backgroundColor = session ? color(s ? s.today : 0) : bars.map(b => color(b.v) + (b.open ? '77' : 'dd'));
+    chart.update('none');
+  }
+
+  function renderTotal(i) {
+    const { w, k } = rpCols[i], kind = k || 'dir', session = w === 'session', s = totalSeries(kind, w);
+    applyTotal(chartFor(i, true), s, kind, session);
+    if (modalOpen() && rpModal.col === i && rpModal.chart._rpTotal) applyTotal(rpModal.chart, s, kind, session);
+    const $ = id => document.getElementById(`rp-${id}-${i}`);
+    $('cp').style.display = 'none';
+    $('empty').style.display = s ? 'none' : 'flex';
+    $('empty').textContent = !rpFlow ? 'Loading…' : kind === 'gex' ? 'No GEX flow recorded yet today' : 'No 0DTE trades yet today';
+    const net = $('net'), span = $('span');
+    span.className = 'rp-col-span';
+    net.title = span.title = '';
+    if (!s) { net.textContent = span.textContent = ''; return; }
+    const st = RP_TOTAL_STYLE[kind], [word, , , cls] = s.last >= 0 ? st.up : st.down;
+    net.textContent = `${word} ${fmtSigned(s.last)}`;
+    net.className = cls;
+    net.title = session ? 'Since the open' : `The last ${windowLabel(w)} of trades, every strike`;
+    span.textContent = session ? 'since 9:30' : `last ${windowLabel(w)} · today ${fmtSigned(s.today)}`;
+  }
+
+  // the canvas's chart, rebuilt when it changes between strikes and time of day
+  function chartFor(i, total) {
+    if (rpCharts[i] && !!rpCharts[i]._rpTotal !== total) { rpCharts[i].destroy(); rpCharts[i] = null; }
+    return rpCharts[i] ||= (total ? makeTotalChart : makeRollingChart)(document.getElementById(`rp-canvas-${i}`));
+  }
+
   // Calls / puts per strike in the given mode, plus totals over the strikes in view.
   function seriesFor(d, mode) {
     if (!d || !d.strikes || !d.strikes.length || d.spot == null) return null;
@@ -383,11 +573,18 @@
   }
 
   function renderColumn(i, d) {
-    const { w, m } = rpCols[i];
+    const { w, m } = rpCols[i], total = m === 'total';
+    if (RP_SOLO) {                           // the strike range and zoom mean nothing over time
+      document.getElementById('rp-range-box').style.display = total ? 'none' : '';
+      document.getElementById('rp-hint').textContent = !total ? RP_SOLO_HINT
+        : w === 'session' ? 'every strike added up · running total since the open' : `every strike added up · one bar = ${windowLabel(w)} · faint bar = still filling`;
+    }
+    document.getElementById(`rp-win-${i}`).title = total ? 'Bar size (Session: the running total)' : 'Time frame';
+    if (total) return renderTotal(i);
+    document.getElementById(`rp-cp-${i}`).style.display = '';
     const side = m === 'side', s = side ? sideSeries(d) : seriesFor(d, m);
-    const chart = rpCharts[i] ||= makeRollingChart(document.getElementById(`rp-canvas-${i}`));
-    applySeries(chart, s, m);
-    if (modalOpen() && rpModal.col === i) applySeries(rpModal.chart, s, m);
+    applySeries(chartFor(i, false), s, m);
+    if (modalOpen() && rpModal.col === i && !rpModal.chart._rpTotal) applySeries(rpModal.chart, s, m);
 
     const empty = document.getElementById(`rp-empty-${i}`);
     const span  = document.getElementById(`rp-span-${i}`);
@@ -435,7 +632,7 @@
     rpSpot = live ? live.spot : null;
     if (!modalOpen()) rpModal = null;      // the modal was closed
     // a reply sent before a chart's time frame changed doesn't have that window yet: keep what it shows
-    rpCols.forEach((c, i) => { if (c.w in wins) renderColumn(i, wins[c.w]); });
+    rpCols.forEach((c, i) => { if (c.m === 'total' || c.w in wins) renderColumn(i, wins[c.w]); });
     // the server sends ET; the dashboard's clock toggle (etToClock) shows it as ET or PT
     const clock = hms => (typeof etToClock === 'function' ? etToClock(hms) : `${hms} ET`);
     document.getElementById('rp-updated').textContent = live && live.updated
@@ -445,23 +642,36 @@
   // ── Full screen (reuses the dashboard's modal) ─────────────────────
   function expandRollingProfile(i) {
     if (typeof openModal !== 'function') return;
-    const { w, m } = rpCols[i];
+    const { w, m, k } = rpCols[i], total = m === 'total';
     openModal(`
       <div style="margin-bottom:8px">
-        <div style="font-size:0.65rem;color:#9a9aac;letter-spacing:2px">ROLLING PROFILE · 0DTE ${modeLabel(m)} · ${windowLabel(w)}</div>
+        <div style="font-size:0.65rem;color:#9a9aac;letter-spacing:2px">ROLLING PROFILE · 0DTE ${modeLabel(m)}${total ? (k === 'gex' ? ' GEX' : ' DIRECTION') + ' FLOW' : ''} · ${windowLabel(w)}</div>
         <div style="font-size:1.4rem;color:#fff;font-weight:bold">${RP_SYMBOL}</div>
-        <div style="font-size:0.8rem;color:#8a8a9c">Scroll to zoom · drag to pan · double-click to reset · ESC to close</div>
+        <div style="font-size:0.8rem;color:#8a8a9c">${total ? '' : 'Scroll to zoom · drag to pan · double-click to reset · '}ESC to close</div>
       </div>`);
     const container = document.getElementById('modal-chart-container');
     container.innerHTML = '<canvas id="rp-modal-canvas"></canvas>';
     const canvas = document.getElementById('rp-modal-canvas');
-    rpModal = { col: i, chart: makeRollingChart(canvas, true) };
+    rpModal = { col: i, chart: (total ? makeTotalChart : makeRollingChart)(canvas, true) };
     modalCJSChart = rpModal.chart;         // closeModal() destroys it
     canvas.addEventListener('dblclick', resetView);
+    if (total) renderTotal(i);
     if (rpLast) renderRollingProfile(rpLast);
   }
 
+  // Total's data, only while a chart shows it
+  async function fetchFlow() {
+    try {
+      const [flow, price] = await Promise.all([`/api/delta_flow/0dte`, `/api/price/${RP_SYMBOL}`]
+        .map(u => fetch(u).then(r => (r.ok ? r.json() : null))));
+      if (!flow) return;
+      rpFlow = { ...flow, price: price || (rpFlow && rpFlow.price) || [] };
+      rpCols.forEach((c, i) => { if (c.m === 'total') renderColumn(i); });
+    } catch (e) { console.warn('[rolling profile] flow', e); }
+  }
+
   async function fetchRollingProfile() {
+    if (rpCols.some(c => c.m === 'total')) fetchFlow();
     try {
       const r = await fetch(fetchUrl());
       if (r.ok) renderRollingProfile(await r.json());

@@ -1133,15 +1133,17 @@ def on_options_quote(quote: dict):
 
 
 def _flow_contract(sym: str):
-    """(side, is_0dte, delta, spot) for delta_flow: delta from the live loop's solved vol,
-    else the chain's."""
+    """(side, is_0dte, delta, spot, gamma) for delta_flow: the greeks from the live loop's
+    solved vol, else the chain's."""
     m = _contract_meta.get(sym)
     if not m:
         return None
-    dl = _contract_greeks(sym)[1]
+    _, dl, gm = _contract_greeks(sym)
     if dl is None:
         dl = m.get('delta')
-    return m['side'], bool(m.get('is_0dte')), dl, current_spot()
+    if gm is None:
+        gm = m.get('gamma')
+    return m['side'], bool(m.get('is_0dte')), dl, current_spot(), gm
 
 
 def on_futures_quote(q: dict):

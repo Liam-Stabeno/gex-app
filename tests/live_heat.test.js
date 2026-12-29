@@ -138,4 +138,19 @@ const c2 = [{ t: T0 + 300 }, { t: T0 + 350 }];
 assert.deepStrictEqual(liveHeatCols(c2, T0 + 340).map(c => c.t), [T0 + 350]);
 assert.deepStrictEqual(liveHeatCols([{ t: T0 + 330 }], T0 + 340), []);
 
+// ── several days joined ──
+// A day rebuilt from open interest has no 'full' view (an empty list): it broke the whole
+// heatmap on 12/29/2026, when 12/28 was joined to it.
+const joinHeatmaps = new Function(HTML.match(/function joinHeatmaps\(days\) \{[\s\S]*?\n        \}\r?\n/)[0] + 'return joinHeatmaps;')();
+const rebuiltDay = { times: [1, 2], spots: [10, 11], strikes: [5, 10], all: [[1, 2], [3, 4]], odte: [[1, 0], [0, 1]],
+                     week: [[1, 2], [3, 4]], full: [], rebuilt: [true, true], rebuilt_until: 2, red: [] };
+const liveDay = { times: [9], spots: [12], strikes: [10, 15], all: [[7, 8]], odte: [[7, 0]], week: [[7, 8]], full: [[9, 9]],
+                  rebuilt_until: null, red: [{ key: 'x:2026-12-31' }], 'x:2026-12-31': [[5, 6]] };
+const both = joinHeatmaps([rebuiltDay, liveDay]);
+assert.deepStrictEqual(both.strikes, [5, 10, 15]);
+assert.deepStrictEqual(both.all, [[1, 2, 0], [3, 4, 0], [0, 7, 8]]);
+assert.deepStrictEqual(both.full, [[0, 0, 0], [0, 0, 0], [0, 9, 9]], "a missing view is blank, not an error");
+assert.deepStrictEqual(both['x:2026-12-31'], [[0, 0, 0], [0, 0, 0], [0, 5, 6]]);
+assert.deepStrictEqual([both.day, both.rebuilt], [[0, 0, 1], [true, true, false]]);
+
 console.log('live_heat.test.js: all passed');

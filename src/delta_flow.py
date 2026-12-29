@@ -13,7 +13,12 @@ That is the delta customers bought, which dealers must buy to stay hedged:
   call bought → +   call sold → -   put bought → -   put sold → +
 
 Two series: the streamed set (today's 0DTE book + the next expiration's top strikes) and
-0DTE only. Tested on 10 days of recorded ticks (tools/tick_flow_test.py): it moves with
+0DTE only. A third, 0dte_gex, is the gamma of the same 0DTE trades from the dealers' side:
+
+    -sign × contracts × gamma × 100 × SPX   ($ per 1-point move)
+
+Up = customers sold options, calls or puts, which leaves dealers longer gamma (steadier
+price); down = customers bought them. It has no direction in it. Tested on 10 days of recorded ticks (tools/tick_flow_test.py): it moves with
 SPX (0DTE same-minute corr +0.63, 15-30 min +0.4-0.7) but does not lead it.
 
 Sessions run 9:30-16:15 ET. One point per minute (the cumulative at that minute), saved
@@ -36,7 +41,7 @@ _DATA_DIR = os.path.join(os.path.dirname(_SRC_DIR), 'data')
 SESSION     = (dtime(9, 30), dtime(16, 15))
 SAVE_EVERY  = 10.0     # s between saves (and at each new minute)
 PUSH_EVERY  = 1.0      # s between SSE pushes
-SERIES      = ('call', 'put', '0dte_call', '0dte_put')
+SERIES      = ('call', 'put', '0dte_call', '0dte_put', '0dte_gex')
 # Prices are cents, but 8.7 + 0.2 is 8.899999999999999 in binary: without this, a trade exactly
 # a spread outside the quote was skipped (3.3% of 12/23/2026's 0DTE contracts) and one exactly
 # at the mid could land on a side (1%).
@@ -98,7 +103,7 @@ def _roll(day: str):
 def record_tick(symbol: str, bid, ask, last, volume, contract, ts: float | None = None,
                 data_dir: str | None = None) -> tuple | None:
     """One streamed option tick (bid/ask/last/volume filled from memory). `contract()` ->
-    (side 'call'|'put', is_0dte, delta, spot) or None; only called when the tick is a
+    (side 'call'|'put', is_0dte, delta, spot, gamma) or None; only called when the tick is a
     trade. Returns the trade: (+1 bought / -1 sold, contracts, delta $ bought), or None when
     there was none in the session or its side is unknown."""
     global _saved_at, _pushed_at
@@ -117,18 +122,23 @@ def record_tick(symbol: str, bid, ask, last, volume, contract, ts: float | None 
     info = contract()
     if not info:
         return sign, contracts, 0.0
-    side, is_0dte, dl, spot = info
+    side, is_0dte, dl, spot, gm = info
     if not dl or not spot or side not in ('call', 'put'):
         return sign, contracts, 0.0
     notional = sign * contracts * dl * 100 * spot
+    adds = {side: notional}
+    if is_0dte:
+        adds['0dte_' + side] = notional
+        if gm and gm > 0:
+            adds['0dte_gex'] = -sign * contracts * gm * 100 * spot
     minute = int(ts // 60) * 60
     with _lock:
         day = dt.date().isoformat()
         if _state['day'] != day:
             _roll(day)
         new_minute = False
-        for key in (side, '0dte_' + side) if is_0dte else (side,):
-            _state['cum'][key] += notional
+        for key, add in adds.items():
+            _state['cum'][key] += add
             pts = _state['points'][key]
             if pts and pts[-1]['time'] == minute:
                 pts[-1]['value'] = _state['cum'][key]
@@ -197,5 +207,8 @@ def get_series(now: datetime | None = None) -> dict:
 
 
 def get_series_0dte(now: datetime | None = None) -> dict:
-    """Today's 0DTE-only call/put series."""
-    return _series('0dte_', now)
+    """Today's 0DTE-only call/put series, and 'gex': the same trades' gamma, dealers' side."""
+    out = _series('0dte_', now)
+    with _lock:
+        out['gex'] = list(_state['points']['0dte_gex']) if out['call'] or out['put'] else []
+    return out

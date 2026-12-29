@@ -20,7 +20,7 @@ global.document = {
 global.localStorage = { _s: {}, getItem(k) { return this._s[k] ?? null; }, setItem(k, v) { this._s[k] = String(v); } };
 const charts = [];
 global.Chart = function (ctx, cfg) { charts.push(this); this.data = cfg.data; this.options = cfg.options;
-  this.plugins = cfg.plugins; this.update = () => {}; this.resetZoom = () => { this.resets = (this.resets || 0) + 1; }; };
+  this.plugins = cfg.plugins; this.update = () => {}; this.destroy = () => { this.destroyed = true; }; this.resetZoom = () => { this.resets = (this.resets || 0) + 1; }; };
 
 const SPOT = 7777.98, G_7780 = 0.02, G_OTHER = 0.001;
 function windowData(w) {
@@ -40,8 +40,14 @@ function windowData(w) {
 const responses = [];
 let empty = false, only = null;
 var noSides = false;
+// Total: the day's running totals, 9:30 = 14:30 UTC. 9:30 calls +100M puts -20M, 9:34 calls -40M, 9:36 puts +60M
+const OPEN = Date.UTC(2026, 11, 29, 14, 30) / 1000, at0 = (m, v) => ({ time: OPEN + 60 * m, value: v });
+let flow = { call: [at0(0, 100e6), at0(4, 60e6)], put: [at0(0, -20e6), at0(6, 40e6)], gex: [at0(0, 5e6), at0(5, 2e6)] };
+const prices = [{ time: OPEN - 86400, close: 1 }, { time: OPEN, close: 7000 }, { time: OPEN + 240, close: 7004 }, { time: OPEN + 360, close: 7010 }];
 global.fetch = async url => {
   responses.push(url);
+  if (url === '/api/delta_flow/0dte') return { ok: true, json: async () => flow };
+  if (url === '/api/price/SPX') return { ok: true, json: async () => prices };
   const keys = url.split('windows=')[1].split(',').filter(k => !only || only.includes(k));
   const windows = {};
   for (const k of keys) windows[k] = empty ? { symbol: 'SPX', spot: null, strikes: [], call: [], put: [], gamma: [] } : windowData(k);
@@ -256,6 +262,76 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   row[0].plugins[0].afterDatasetsDraw({ scales: { y: { getPixelForValue: () => 100 } },
     chartArea: { left: 0, right: 200, top: 0, bottom: 400 }, ctx: fakeCtx });
   assert(drawn.includes('stroke'), 'spot line drawn');
+
+  // Total on one chart: every strike in one number per time frame, over the day
+  const realNow = Date.now;
+  Date.now = () => (OPEN + 400) * 1000;        // 9:36:40
+  responses.length = 0;
+  const made = charts.length, strikesChart = charts[3];
+  el('rp-win-3').listeners.change({ target: { value: '300' } });
+  el('rp-mode-3-total').listeners.click();
+  assert.strictEqual(el('rp-kind-3').style.display, '', 'its Direction / GEX switch appears');
+  await tick();
+  assert(responses.includes('/api/delta_flow/0dte') && responses.includes('/api/price/SPX'));
+  assert(strikesChart.destroyed, 'the strikes chart gives up its canvas');
+  assert.strictEqual(charts.length, made + 1);
+  const total = charts.at(-1), [fl, px] = total.data.datasets;
+  assert.deepStrictEqual(fl.data, [40e6, 60e6], '5-min bars: 9:30 = 100 - 20 - 40, 9:35 = +60');
+  assert.deepStrictEqual(px.data, [7004, 7010], "SPX's last price in each bar, yesterday's left out");
+  assert.deepStrictEqual(total.data.labels, ['09:30', '09:35']);
+  assert.deepStrictEqual(fl.backgroundColor, ['#00e676dd', '#00e67677'], 'the bar still filling is faint');
+  assert.strictEqual(el('rp-net-3').textContent, 'Bullish +20M', 'the last 5 minutes, 9:32 to 9:36: -40 + 60');
+  assert.strictEqual(el('rp-span-3').textContent, 'last 5 min · today +100M');
+  assert.strictEqual(el('rp-cp-3').style.display, 'none', 'no per-side totals');
+  const say = total.options.plugins.tooltip.callbacks;
+  assert.strictEqual(say.label({ chart: total, dataset: fl, dataIndex: 0, raw: 40e6 }), 'Bullish +40M (calls +60M, puts -20M)');
+  assert.strictEqual(say.title([{ dataset: fl, dataIndex: 0 }]), '09:30 – 09:35');
+  // GEX: gamma sold to dealers up, bought from them down; in the page's unit
+  el('rp-kind-3-gex').listeners.click();
+  assert.deepStrictEqual(fl.data, [5e6, -3e6]);
+  assert.strictEqual(el('rp-net-3').textContent, 'Options bought -3.0M');
+  assert.strictEqual(el('rp-net-3').className, 'rp-gb', 'not the bullish / bearish colors');
+  global.gexUnitMult = () => 70;
+  el('rp-kind-3-gex').listeners.click();
+  assert.deepStrictEqual(fl.data, [350e6, -210e6], 'per 1% move');
+  el('rp-kind-3-dir').listeners.click();
+  assert.deepStrictEqual(fl.data, [40e6, 60e6], 'direction is in $ of delta, whatever the GEX unit');
+  delete global.gexUnitMult;
+  // Session: the running total, a point a minute; 1 min keeps the latest bars only
+  el('rp-win-3').listeners.change({ target: { value: 'session' } });
+  assert.strictEqual(fl.type, 'line');
+  assert.deepStrictEqual(fl.data, [80e6, 80e6, 80e6, 80e6, 40e6, 40e6, 100e6]);
+  assert.strictEqual(el('rp-net-3').textContent, 'Bullish +100M');
+  flow = { ...flow, call: [...flow.call, at0(200, 0)] };
+  el('rp-win-3').listeners.change({ target: { value: '60' } });
+  await poll(); await tick();
+  assert.strictEqual(fl.type, 'bar');
+  assert.strictEqual(fl.data.length, 78); assert.strictEqual(fl.data.at(-1), -60e6);
+  // zooming the strikes leaves it alone, and so does a strikes chart's full-screen copy
+  gesture(row[1], 7770, 7810);
+  row[1].options.plugins.zoom.pan.onPan({ chart: row[1] });
+  assert.strictEqual(total.options.scales.y.min, undefined);
+  el('rp-canvas-1').listeners.dblclick();
+  assert.strictEqual(total.resets || 0, 0);
+  // full screen
+  el('rp-head-3').listeners.dblclick();
+  assert(opened.includes('TOTAL DIRECTION FLOW · 1 min'), opened);
+  assert.deepStrictEqual(charts.at(-1).data.datasets[0].data, fl.data);
+  global.modalCJSChart = null;
+  // nothing recorded yet: says so, by kind
+  flow = { call: [at0(0, 1)], put: [] };
+  await poll(); await tick();
+  el('rp-kind-3-gex').listeners.click();
+  assert.strictEqual(el('rp-empty-3').textContent, 'No GEX flow recorded yet today');
+  assert.deepStrictEqual(JSON.parse(localStorage.getItem('rpCols'))[3], { w: '60', m: 'total', k: 'gex' }, 'remembered');
+  // back to strikes: a new strikes chart, and the flow is no longer fetched
+  el('rp-mode-3-vol').listeners.click();
+  assert(total.destroyed); assert.strictEqual(el('rp-kind-3').style.display, 'none');
+  assert.strictEqual(el('rp-cp-3').style.display, ''); assert.strictEqual(at(charts.at(-1), 0, 7780), 120000);
+  responses.length = 0;
+  await poll(); await tick();
+  assert.strictEqual(responses.length, 1, 'only the strikes');
+  Date.now = realNow;
 
   // a fresh load restores each chart's choices; bad saved values fall back to the defaults
   localStorage.setItem('rpCols', JSON.stringify([{ w: '3600', m: 'gex' }, { w: 'bogus', m: 'x' }]));

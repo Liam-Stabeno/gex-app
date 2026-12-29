@@ -40,8 +40,8 @@ def test_classify():
     assert D.classify(1.0, 1.2, None, 0.0) is None       # no trade price
 
 
-def tick(sym, bid, ask, last, vol, t, side="call", odte=True, dl=0.5, spot=7700.0):
-    D.record_tick(sym, bid, ask, last, vol, lambda: (side, odte, dl, spot), ts=t)
+def tick(sym, bid, ask, last, vol, t, side="call", odte=True, dl=0.5, spot=7700.0, gm=0.01):
+    D.record_tick(sym, bid, ask, last, vol, lambda: (side, odte, dl, spot, gm), ts=t)
 
 
 def test_classify_isnt_fooled_by_binary_rounding():
@@ -58,7 +58,7 @@ def test_classify_isnt_fooled_by_binary_rounding():
 
 
 def test_record_tick_returns_the_trade():
-    rec = lambda last, vol, t, info=("call", True, 0.5, 7700.0): D.record_tick("C", 1.0, 1.2, last, vol, lambda: info, ts=T0 + t)
+    rec = lambda last, vol, t, info=("call", True, 0.5, 7700.0, 0.01): D.record_tick("C", 1.0, 1.2, last, vol, lambda: info, ts=T0 + t)
     assert rec(1.1, 100, 0) is None, "the first tick is only a baseline"
     assert rec(1.2, 110, 1) == (1, 10, pytest.approx(10 * 0.5 * 100 * 7700))
     assert rec(1.0, 113, 2) == (-1, 3, pytest.approx(-3 * 0.5 * 100 * 7700))
@@ -79,6 +79,40 @@ def test_signs_and_series():
     assert c["0dte_call"] == pytest.approx(10 * 0.5 * 100 * 7700), "the next expiration isn't 0DTE"
     assert c["put"] == pytest.approx(-5 * 0.4 * 100 * 7700) == c["0dte_put"]
     assert D.get_series(datetime.fromtimestamp(T0, ET))["call"] == [{"time": int(T0 // 60) * 60, "value": c["call"]}]
+
+
+def test_gex_flow_is_the_dealers_side():
+    """Bought, calls or puts: dealers shorter gamma, so down; sold: up. 0DTE only."""
+    unit = 0.01 * 100 * 7700
+    gex = lambda: D._state["cum"]["0dte_gex"]
+    tick("C", 1.0, 1.2, 1.1, 100, T0)
+    tick("C", 1.0, 1.2, 1.2, 110, T0 + 1)                                  # 10 calls bought
+    assert gex() == pytest.approx(-10 * unit)
+    tick("P", 2.0, 2.2, 2.1, 50, T0 + 2, side="put", dl=-0.4)
+    tick("P", 2.0, 2.2, 2.2, 55, T0 + 3, side="put", dl=-0.4)              # 5 puts bought
+    assert gex() == pytest.approx(-15 * unit), "puts bought add up with calls bought"
+    tick("P", 2.0, 2.2, 2.0, 75, T0 + 61, side="put", dl=-0.4)             # 20 puts sold
+    tick("N", 3.0, 3.2, 3.1, 7, T0 + 62, odte=False)
+    tick("N", 3.0, 3.2, 3.0, 9, T0 + 63, odte=False)                       # the next expiration
+    tick("C", 1.0, 1.2, 1.2, 111, T0 + 64, gm=None)                        # no gamma: delta only
+    assert gex() == pytest.approx(5 * unit)
+    minute = int(T0 // 60) * 60
+    now = datetime.fromtimestamp(T0 + 70, ET)
+    assert D.get_series_0dte(now)["gex"] == [{"time": minute, "value": pytest.approx(-15 * unit)},
+                                             {"time": minute + 60, "value": pytest.approx(5 * unit)}]
+    assert D.get_series_0dte(datetime.fromtimestamp(T0 + 86400, ET)) == {"call": [], "put": [], "gex": []}
+
+
+def test_a_file_from_before_gex_flow_loads(fresh):
+    minute = int(T0 // 60) * 60
+    (fresh / "delta_flow_ticks_2026-10-21.json").write_text(json.dumps({
+        "day": "2026-10-21", "cum": {"call": 5.0, "put": 0.0, "0dte_call": 5.0, "0dte_put": 0.0},
+        "points": {k: [{"time": minute, "value": 5.0}] for k in ("call", "0dte_call")}}))
+    D.load_today(datetime.fromtimestamp(T0 + 120, ET))
+    assert D._state["cum"]["0dte_gex"] == 0.0 and D._state["points"]["0dte_gex"] == []
+    tick("C", 1.0, 1.2, 1.1, 0, T0 + 120)
+    tick("C", 1.0, 1.2, 1.0, 1, T0 + 121)                                  # one sold: counting starts
+    assert D._state["cum"]["0dte_gex"] == pytest.approx(0.01 * 100 * 7700)
 
 
 def test_quote_only_and_resets_dont_count():
