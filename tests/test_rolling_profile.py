@@ -364,3 +364,59 @@ def test_zero_dte_gamma_provider(monkeypatch):
     assert set(g) == {7780.0, 7800.0}, "0DTE only"
     assert g[7780.0] == pytest.approx(bs._bs_gamma(7777.0, 7780.0, 2 / (24 * 365), background._RISK_FREE, 0.12))
     assert g[7800.0] == 0.004, "no live vol yet: the chain's gamma"
+
+
+# ── bought / sold ────────────────────────────────────────────────────
+
+def sides(r, k):
+    i = r["strikes"].index(k)
+    return tuple(r[n][i] for n in rp.SIDES)
+
+
+def test_bought_and_sold_follow_the_window():
+    rp.record_chain("$SPX", chain({7780.0: (100, 100), 7785.0: (10, 10)}), ts=T0)
+    rp.record_trade("SPX", 7780.0, "call", 1, 30, 3e6, ts=T0 + 10)
+    rp.record_trade("SPX", 7780.0, "put", -1, 20, 2e6, ts=T0 + 11)
+    rp.record_chain("$SPX", chain({7780.0: (135, 120), 7785.0: (10, 10)}), ts=T0 + 60)
+    rp.record_trade("SPX", 7780.0, "call", -1, 5, -5e5, ts=T0 + 70)
+    rp.record_chain("$SPX", chain({7780.0: (140, 120), 7785.0: (10, 10)}), ts=T0 + 120)
+    one = rp.rolling("SPX", 60, now=T0 + 120)
+    assert sides(one, 7780.0) == (0, 5, 0, 0, -5e5), "the last minute only"
+    two = rp.rolling("SPX", 120, now=T0 + 120)
+    assert sides(two, 7780.0) == (30, 5, 0, 20, 4.5e6) and sides(two, 7785.0) == (0, 0, 0, 0, 0)
+    assert two["call"][0] == 40, "5 of the 40 calls had no clear side"
+    assert sides(rp.rolling("SPX", rp.SESSION, now=T0 + 120), 7780.0) == (30, 5, 0, 20, 4.5e6)
+
+
+def test_bought_and_sold_carry_on_after_a_restart():
+    rp.record_chain("$SPX", chain({7780.0: (100, 100)}), ts=T0)
+    rp.record_trade("SPX", 7780.0, "call", 1, 30, 3e6, ts=T0 + 10)
+    rp.record_chain("$SPX", chain({7780.0: (130, 100)}), ts=T0 + 60)
+    rp._reset_for_tests()                                           # the app stops; its day file stays
+    rp.record_trade("SPX", 7780.0, "call", 1, 4, 4e5, ts=T0 + 90)   # a trade before the file is read back
+    rp.record_chain("$SPX", chain({7780.0: (150, 100)}), ts=T0 + 120)
+    assert sides(rp.rolling("SPX", rp.SESSION, now=T0 + 120), 7780.0) == (34, 0, 0, 0, 3.4e6)
+    assert sides(rp.rolling("SPX", 60, now=T0 + 120), 7780.0) == (4, 0, 0, 0, 4e5)
+
+
+def test_bought_and_sold_start_over_each_day():
+    rp.record_chain("$SPX", chain({7780.0: (100, 100)}), ts=T0)
+    rp.record_trade("SPX", 7780.0, "call", 1, 30, 3e6, ts=T0 + 10)
+    rp.record_chain("$SPX", chain({7780.0: (130, 100)}), ts=T0 + 60)
+    rp.record_chain("$SPX", chain({7780.0: (5, 5)}, exp="2026-10-06:0"), ts=T0 + 86400)
+    assert sides(rp.rolling("SPX", rp.SESSION, now=T0 + 86400), 7780.0) == (0, 0, 0, 0, 0)
+
+
+def test_snapshots_from_before_bought_and_sold_still_load():
+    rp._day_file("SPX", T0).write_text(json.dumps({"ts": T0, "spot": 7780.0, "v": {"7780": [100, 100]}}) + "\n")
+    rp.record_trade("SPX", 7780.0, "put", 1, 7, -7e5, ts=T0 + 5)
+    rp.record_chain("$SPX", chain({7780.0: (110, 120)}), ts=T0 + 60)
+    r = rp.rolling("SPX", 60, now=T0 + 60)
+    assert (r["call"], r["put"]) == ([10], [20]) and sides(r, 7780.0) == (0, 0, 7, 0, -7e5)
+
+
+def test_out_of_session_trades_dont_count():
+    rp.record_chain("$SPX", chain({7780.0: (100, 100)}), ts=T0)
+    rp.record_trade("SPX", 7780.0, "call", 1, 30, 3e6, ts=T0 - 86400 / 2)
+    rp.record_chain("$SPX", chain({7780.0: (130, 100)}), ts=T0 + 60)
+    assert sides(rp.rolling("SPX", rp.SESSION, now=T0 + 60), 7780.0) == (0, 0, 0, 0, 0)

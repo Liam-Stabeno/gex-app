@@ -32,6 +32,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from delta_flow import EPS
+
 ET = ZoneInfo('America/New_York')
 
 _SRC_DIR  = os.path.dirname(os.path.abspath(__file__))
@@ -55,10 +57,10 @@ def classify_frame(bid, ask, prev_last, last) -> np.ndarray:
     with np.errstate(invalid='ignore'):
         spread = ask - bid
         valid = (last > 0) & (ask > 0) & (bid >= 0) & (bid <= ask)
-        valid &= ~((last > ask + spread) | (last < bid - spread))
+        valid &= ~((last > ask + spread + EPS) | (last < bid - spread - EPS))
         mid = (bid + ask) / 2
         tick = np.where(np.isnan(prev_last) | (last == prev_last), 0.0, np.sign(last - prev_last))
-        out = np.select([last >= ask, last <= bid, last != mid], [1.0, -1.0, np.sign(last - mid)], tick)
+        out = np.select([last >= ask, last <= bid, np.abs(last - mid) > EPS], [1.0, -1.0, np.sign(last - mid)], tick)
     return np.where(valid, out, np.nan)
 
 

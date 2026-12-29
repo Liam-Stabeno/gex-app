@@ -27,6 +27,9 @@ DATA_DIR = os.path.join(os.path.dirname(_SRC_DIR), 'data')
 FIELDS = ['time', 'symbol', 'expiry', 'strike', 'side', 'open', 'high', 'low', 'close', 'volume']
 
 from zoneinfo import ZoneInfo
+
+import expiry
+
 ET = ZoneInfo('America/New_York')
 
 
@@ -36,14 +39,14 @@ def contracts_from_chain(chain: dict, spot: float, band: float, expiries=None, t
     out = []
     for side, key in (('call', 'callExpDateMap'), ('put', 'putExpDateMap')):
         for exp_key, strikes in (chain.get(key) or {}).items():
-            exp = exp_key.split(':')[0]
-            if expiries is not None and exp not in expiries:
-                continue
             for strike_s, opts in strikes.items():
                 k = float(strike_s)
                 if abs(k - spot) > band:
                     continue
                 for o in opts or []:
+                    exp = (expiry.of_symbol(o.get('symbol')) or (None, exp_key.split(':')[0]))[1]
+                    if expiries is not None and exp not in expiries:
+                        continue
                     if o.get('symbol') and (not traded_only or (o.get('totalVolume') or 0) > 0):
                         out.append((o['symbol'], exp, k, side))
     out.sort(key=lambda c: (c[1], abs(c[2] - spot), c[3]))

@@ -315,13 +315,18 @@ def register(app):
         with _cache_lock:
             return jsonify(list(_cache.values()))
 
+    def rtd_status(status: dict) -> dict:
+        """The thinkorswim link plus the source the live GEX runs on (None: neither is live)."""
+        import background
+        return {**status, 'source': background.live_quote_source()}
+
     @app.route('/api/rtd/status')
     def api_rtd_status():
-        return jsonify(tos_rtd.get_status())
+        return jsonify(rtd_status(tos_rtd.get_status()))
 
     @app.route('/api/rtd/toggle', methods=['POST'])
     def api_rtd_toggle():
-        return jsonify(tos_rtd.toggle())
+        return jsonify(rtd_status(tos_rtd.toggle()))
 
     @app.route('/api/wake', methods=['GET', 'POST'])
     def api_wake():

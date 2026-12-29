@@ -44,6 +44,28 @@ def tick(sym, bid, ask, last, vol, t, side="call", odte=True, dl=0.5, spot=7700.
     D.record_tick(sym, bid, ask, last, vol, lambda: (side, odte, dl, spot), ts=t)
 
 
+def test_classify_isnt_fooled_by_binary_rounding():
+    """8.7 + 0.2 is 8.899999999999999: a print exactly a spread outside the quote was skipped."""
+    assert D.classify(8.5, 8.7, None, 8.9) == 1 and D.classify(8.5, 8.7, None, 8.95) is None
+    assert D.classify(0.3, 0.4, None, 0.2) == -1 and D.classify(0.3, 0.4, None, 0.15) is None
+    cents = [(b / 100, (b + w) / 100) for b in range(5, 900, 5) for w in (10, 20, 30)]
+    for bid, ask in cents:
+        mid, spread = round((bid + ask) / 2, 2), round(ask - bid, 2)
+        assert D.classify(bid, ask, mid, mid) == 0, f"{bid} x {ask}: the mid has no side"
+        assert D.classify(bid, ask, None, round(ask + spread, 2)) == 1, f"{bid} x {ask}"
+        if bid > spread:
+            assert D.classify(bid, ask, None, round(bid - spread, 2)) == -1, f"{bid} x {ask}"
+
+
+def test_record_tick_returns_the_trade():
+    rec = lambda last, vol, t, info=("call", True, 0.5, 7700.0): D.record_tick("C", 1.0, 1.2, last, vol, lambda: info, ts=T0 + t)
+    assert rec(1.1, 100, 0) is None, "the first tick is only a baseline"
+    assert rec(1.2, 110, 1) == (1, 10, pytest.approx(10 * 0.5 * 100 * 7700))
+    assert rec(1.0, 113, 2) == (-1, 3, pytest.approx(-3 * 0.5 * 100 * 7700))
+    assert rec(1.0, 113, 3) is None, "no trade"
+    assert rec(1.2, 115, 4, None) == (1, 2, 0.0), "its side is known even without a delta"
+
+
 def test_signs_and_series():
     # call bought at the ask: +; put bought at the ask (delta < 0): -; call sold at the bid: -
     tick("C", 1.0, 1.2, 1.1, 100, T0)                   # first tick: baseline only

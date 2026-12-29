@@ -24,6 +24,8 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+import expiry
+
 ET = ZoneInfo('America/New_York')
 _DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
 
@@ -323,10 +325,11 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
                 _hm_cache.pop(key)                       # the day's plain file was archived
             if done_key in _hm_done:
                 return _hm_done[done_key]
-    # Session only: until 2026-10-08 the grid also ran 16:00-16:15, when the expired
-    # 0DTE still showed huge gamma (a fake -351M wall). Those lines stay in the file.
-    snaps = [x for x in _hm_snapshots(path, day.isoformat())
-             if datetime.fromtimestamp(x[0], ET).time() < dtime(16, 0)] if path else []
+    # Session only: until 2026-10-08 the grid also ran 16:00-16:15, when the expired 0DTE
+    # still showed huge gamma (a fake -351M wall), and on 12/24/2026 past the 13:00 close.
+    # Those lines stay in the file.
+    close = expiry.expires_at(day.isoformat()).timestamp()
+    snaps = [x for x in _hm_snapshots(path, day.isoformat()) if x[0] < close] if path else []
     if not snaps and not rb_path:
         return empty
     # rebuilt minutes fill what wasn't recorded: a recorded snapshot wins its own minute

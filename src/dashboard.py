@@ -179,7 +179,7 @@ if __name__ == '__main__':
     for symbol in SYMBOLS:
         background.refresh_gex(symbol)
 
-    # Start TOS RTD if available (lower latency options quotes)
+    # Start TOS RTD if available (backup option quotes for the live GEX)
     tos_rtd.start()
 
     # Start background threads

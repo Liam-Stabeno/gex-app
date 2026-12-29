@@ -42,3 +42,7 @@ def test_alert_side_from_the_quote_before_the_trade():
     # far outside the quote before (1.3/1.5, spread 0.2): a multi-leg order's leg, no side
     tick(**{"4": 2.4, "8": 2100})
     assert alerts[-1]["direction"] is None
+    # exactly a spread outside still counts (8.7 + 0.2 is 8.899999999999999 in binary)
+    tick(**{"2": 8.5, "3": 8.7})
+    tick(**{"4": 8.9, "8": 3100})
+    assert alerts[-1]["direction"] == "BUY"

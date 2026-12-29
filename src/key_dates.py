@@ -86,17 +86,24 @@ def _load_events(path: str = EVENTS_CSV) -> dict:
     return _events
 
 
-def options_close(day: str, path: str = EVENTS_CSV) -> str:
-    """'HH:MM' ET when SPX options stop trading on `day`: 16:00, or 15 minutes after the
-    stock market's early close (13:00 -> 13:15) on the calendar's early-close days. Without
-    the calendar, 16:00."""
+def stock_close(day: str, path: str = EVENTS_CSV) -> str:
+    """'HH:MM' ET when the stock market closes on `day`, which is when the options expiring
+    that day stop trading: 16:00, or the calendar's early close (13:00). Without the
+    calendar, 16:00."""
     try:
         t = _load_events(path)['early'].get(day)
     except (OSError, ValueError, KeyError):
         t = None
-    if not t:
-        return '16:00'
-    h, m = map(int, t.split(':')[:2])
+    return f'{int(t.split(":")[0]):02d}:{t.split(":")[1]}' if t else '16:00'
+
+
+def options_close(day: str, path: str = EVENTS_CSV) -> str:
+    """'HH:MM' ET by which the day's SPX option trading is over: 16:00, or on an early-close
+    day 15 minutes after the stock market's close (13:15), when later expirations stop."""
+    close = stock_close(day, path)
+    if close == '16:00':
+        return close
+    h, m = map(int, close.split(':'))
     m += 15
     return f'{h + m // 60:02d}:{m % 60:02d}'
 

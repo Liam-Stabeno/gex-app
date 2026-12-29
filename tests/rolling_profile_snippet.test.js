@@ -31,10 +31,15 @@ function windowData(w) {
   }
   const session = w === 'session';
   return { symbol: 'SPX', window_sec: session ? 0 : Number(w), covered_sec: session ? 21600 : Number(w),
-           partial: w === '1800', spot: SPOT, updated: '14:24:30', strikes, call, put, gamma };
+           partial: w === '1800', spot: SPOT, updated: '14:24:30', strikes, call, put, gamma,
+           ...(noSides ? {} : {      // 7780: calls 50,000 bought / 30,000 sold; 7750: puts 10,000 / 45,000
+             call_bought: strikes.map(k => k === 7780 ? 50000 : 0), call_sold: strikes.map(k => k === 7780 ? 30000 : 0),
+             put_bought: strikes.map(k => k === 7750 ? 10000 : 0), put_sold: strikes.map(k => k === 7750 ? 45000 : 0),
+             net_delta: strikes.map(k => k === 7780 ? 3e9 : k === 7750 ? 1.5e9 : k === 7400 ? -9e9 : 0) }) };
 }
 const responses = [];
 let empty = false, only = null;
+var noSides = false;
 global.fetch = async url => {
   responses.push(url);
   const keys = url.split('windows=')[1].split(',').filter(k => !only || only.includes(k));
@@ -124,6 +129,37 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   assert.strictEqual(tip({ chart: row[0], dataset: { label: 'Calls' }, parsed: { x: 12345 } }), 'Calls: 12,345');
   assert.strictEqual(responses.length, 1, 'switching mode re-renders without a new request');
   assert.deepStrictEqual(JSON.parse(localStorage.getItem('rpCols')).map(c => c.m), ['vol', 'vol', 'gex', 'vol']);
+
+  // Bought / Sold on one chart: net contracts per strike around zero, bought to the right
+  el('rp-mode-2-side').listeners.click();
+  assert.strictEqual(el('rp-mode-2-side').className, 'active');
+  assert.strictEqual(at(row[2], 0, 7780), 20000, 'calls: 50,000 bought less 30,000 sold');
+  assert.strictEqual(at(row[2], 1, 7750), -35000, 'puts: net sold');
+  const sx = row[2].options.scales.x;
+  assert.strictEqual(sx.reverse, false); assert(sx.min === -sx.max && sx.max > 35000, 'zero in the middle');
+  assert.strictEqual(el('rp-ctot-2').textContent, '+20K');
+  assert.strictEqual(el('rp-ptot-2').textContent, '-35K');
+  assert.strictEqual(el('rp-net-2').textContent, 'Bullish +4.5B', 'strikes in view only');
+  assert.strictEqual(el('rp-net-2').className, 'rp-c');
+  assert.strictEqual(el('rp-span-2').textContent, 'only 30m00s');
+  assert(el('rp-span-2').title.startsWith('only 30m00s of history · 31% unclear'), el('rp-span-2').title);
+  el('rp-mode-0-side').listeners.click();
+  assert.strictEqual(el('rp-span-0').textContent, '31% unclear');
+  el('rp-mode-0-vol').listeners.click();
+  assert.strictEqual(tip({ chart: row[2], dataset: { label: 'Puts' }, parsed: { x: -35000 }, raw: { b: 10000, s: 45000 } }),
+    'Puts: 10,000 bought · 45,000 sold · net −35,000');
+  assert.strictEqual(at(row[0], 0, 7780), 120000, 'chart 0 still shows volume');
+  noSides = true;                              // nothing classed yet
+  await poll(); await tick();
+  assert.strictEqual(el('rp-empty-2').textContent, 'No bought / sold trades in this window yet');
+  assert.strictEqual(el('rp-empty-2').style.display, 'flex');
+  noSides = false;
+  await poll(); await tick();
+  assert.strictEqual(el('rp-empty-2').style.display, 'none');
+  responses.length = 1;
+  el('rp-mode-2-gex').listeners.click();
+  assert.strictEqual(sx.reverse, true); assert.strictEqual(sx.min, undefined, 'back to the mirrored volume axis');
+  assert.strictEqual(el('rp-span-2').textContent, 'only 30m00s of history');
 
   // time frame per chart: new request with that window, other charts unchanged
   el('rp-win-0').listeners.change({ target: { value: '60' } });
@@ -243,6 +279,8 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   assert(solo._html.includes('id="rp-win-0"') && !solo._html.includes('id="rp-win-1"'), 'just the one');
   assert(selectOf(solo._html, 0).includes('value="900" selected') && solo._html.includes('id="rp-mode-0-gex" class="active"'));
   assert.strictEqual(responses[0], '/api/rolling_profile/SPX?windows=900', 'asks for its window only');
+  el('rp-mode-0-side').listeners.click();
+  assert.strictEqual(el('rp-span-0').textContent, 'actual 15m00s · 31% unclear', 'room for both on its own');
   el('rp-mode-0-vol').listeners.click();
   assert.deepStrictEqual(JSON.parse(localStorage.getItem('rpCols-solo2')), [{ w: '900', m: 'vol' }], 'kept under its own key');
   assert.strictEqual(JSON.parse(localStorage.getItem('rpCols'))[0].w, '3600', "the panel's choices untouched");

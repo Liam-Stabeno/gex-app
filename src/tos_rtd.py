@@ -14,6 +14,12 @@ watches, read from the running thinkorswim (the feed Excel's =RTD("tos.rtd", ...
   type library (RTDServerLib) gives them their DISPIDs.
 - ServerStart gets a Python IRTDUpdateEvent; quotes are polled with RefreshData every ~100 ms
   (thinkorswim doesn't call UpdateNotify on it). Thread-safe _quotes, read via get_quote().
+- A connection goes silent for good when a trading session ends (every day at 09:25-09:29 ET,
+  12/21-12/23: still "connected", polled 10x a second, nothing arriving), while a new one gets
+  quotes at once. So the feed counts as live only while quotes change (is_live), and a silent
+  one is dropped and connected again while SPX options trade.
+- The backup source: Schwab's stream is ahead of it, by 0.3-0.4 s on 2026-12-23 and about
+  0.25 s on 12/29 (a minute each; the lead moves, 0.05 s in one half minute).
 
 Option symbol format: .SPXW261216C6850
 """
@@ -23,6 +29,8 @@ import sys
 import threading
 import time
 import winreg
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 if 'pythoncom' not in sys.modules:
     sys.coinit_flags = 0        # the importing (main) thread joins the MTA: see above
@@ -30,9 +38,14 @@ import pythoncom                # noqa: E402
 import win32com.client          # noqa: E402
 import win32com.server.util     # noqa: E402
 
+import expiry                   # noqa: E402
+
 _TYPELIB = ('{BA792DC8-807E-43E3-B484-47465D82C4D1}', 0, 1, 0)   # thinkorswim's RTDServerLib
 _PROBE_TOPIC = 1               # topic ids are indexes into an array thinkorswim sizes 200,000
-STALE_SEC = 5.0                # a quote unchanged this long is left to Schwab's
+QUIET_SEC = 15.0               # no quote has changed for this long: the feed isn't live
+RECONNECT_SEC = 20.0           # silent this long while options trade: connect again, waiting
+RECONNECT_MAX_SEC = 600.0      # twice as long each time that brings nothing, up to this
+_ET = ZoneInfo('America/New_York')
 _MAX_TOPIC = 199_000           # (2,000,000,000 made it throw ArrayIndexOutOfBounds in a dialog)
 
 
@@ -66,21 +79,22 @@ def _refresh_pairs(r) -> list:
 
 # ── Public quote store ────────────────────────────────────────────────────────
 
-_quotes: dict[str, dict] = {}
+_quotes: dict[str, dict] = {}      # this connection's quotes: symbol -> {'bid', 'ask'}
+_spx: tuple[float, float] = (0.0, 0.0)   # SPX last, time.time() of its last change
 _quotes_lock = threading.Lock()
 
 # ── Internal state ────────────────────────────────────────────────────────────
 
 _thread: threading.Thread | None = None
 _running   = False
-_pending_symbols: set[str] = set()
-_pending_lock    = threading.Lock()
+_wanted: set[str] = set()          # every contract the live loop has asked for
+_wanted_lock = threading.Lock()
 _available: bool | None = None
 
 # ── Toggle state ──────────────────────────────────────────────────────────────
 _enabled     = True
 _connected   = False
-_quote_count = 0
+_last_change = 0.0       # time.time() a quote last changed
 
 
 # ── Symbol conversion ─────────────────────────────────────────────────────────
@@ -120,15 +134,43 @@ def is_available() -> bool:
 
 
 def is_enabled() -> bool:   return _enabled
+
+
+def is_live(now: float | None = None) -> bool:
+    """Connected with quotes changing. Connected alone says nothing: a silent connection
+    looks the same, and so does thinkorswim closed."""
+    return _connected and (time.time() if now is None else now) - _last_change <= QUIET_SEC
+
+
+def options_trading(now: float | None = None) -> bool:
+    """Do SPX options trade now (Cboe, ET)? Overnight 20:15-09:25, Sunday evening to Friday
+    morning; 09:30-16:15; curb session to 17:00. Holidays count as open: the reconnects
+    just back off."""
+    t = datetime.fromtimestamp(time.time() if now is None else now, _ET)
+    wd, hm = t.weekday(), (t.hour, t.minute)
+    if hm < (9, 25):
+        return wd < 5
+    if hm >= (20, 15):
+        return wd in (6, 0, 1, 2, 3)
+    return wd < 5 and (9, 30) <= hm < (17, 0)
+
+
 def get_quote(tos_symbol: str, now: float | None = None) -> tuple[float, float]:
-    """(bid, ask), or (0, 0) when thinkorswim hasn't changed it for STALE_SEC: the caller
-    falls back to Schwab's quote, so a closed or frozen thinkorswim can't hold the live GEX
-    on old prices (RefreshData only reports changes, so a quiet contract falls back too)."""
+    """(bid, ask), or (0, 0) without one or while the feed isn't live, so a closed or silent
+    thinkorswim can't hold the live GEX on old prices. A contract that hasn't changed while
+    others do is current."""
+    if not is_live(now):
+        return 0.0, 0.0
     with _quotes_lock:
         q = _quotes.get(tos_symbol, {})
-        if (now or time.time()) - q.get('t', 0.0) > STALE_SEC:
-            return 0.0, 0.0
         return q.get('bid', 0.0), q.get('ask', 0.0)
+
+
+def get_spot(now: float | None = None) -> float:
+    """SPX last while it's ticking, else 0."""
+    now = time.time() if now is None else now
+    return _spx[0] if is_live(now) and now - _spx[1] <= QUIET_SEC else 0.0
+
 
 def toggle() -> dict:
     global _enabled
@@ -136,15 +178,23 @@ def toggle() -> dict:
     print(f'[RTD] {"Enabled" if _enabled else "Disabled"} by user')
     return get_status()
 
+
 def get_status() -> dict:
-    return {'registered': is_available(), 'connected': _connected,
-            'enabled': _enabled, 'quote_count': _quote_count}
+    return {'registered': is_available(), 'connected': _connected, 'enabled': _enabled,
+            'live': is_live(), 'trading': options_trading(), 'last_change': _last_change or None,
+            'quote_count': len(_quotes)}
+
 
 def add_symbols(tos_symbols: list[str]):
-    with _pending_lock:
-        for s in tos_symbols:
-            if s not in _quotes:
-                _pending_symbols.add(s)
+    with _wanted_lock:
+        _wanted.update(tos_symbols)
+
+
+def _unexpired(symbols, now: float) -> set[str]:
+    """The symbols whose contract hasn't expired at `now`, by the date in the symbol."""
+    at = datetime.fromtimestamp(now, _ET)
+    return {s for s in symbols if (c := expiry.of_symbol(s)) and not expiry.is_expired(c[1], at, c[0])}
+
 
 def start():
     global _thread, _running
@@ -189,99 +239,115 @@ def _try_connect():
         return None
 
 
+def _pump(seconds: float):
+    """Wait, pumping COM messages, or until stop()."""
+    end = time.time() + seconds
+    while _running and time.time() < end:
+        pythoncom.PumpWaitingMessages()
+        time.sleep(0.1)
+
+
 def _rtd_thread_main():
     pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
-    global _connected, _running
+    global _connected
 
-    rtd = None
-    while _running and rtd is None:
+    wait = RECONNECT_SEC
+    while _running:
         rtd = _try_connect()
-        if rtd:
-            _connected = True
-            print('[RTD] Connected — starting quote polling')
-        else:
-            _connected = False
+        if rtd is None:
             print('[RTD] not connected: retrying in 15 s')
-            for _ in range(150):
-                if not _running: break
-                pythoncom.PumpWaitingMessages()
-                time.sleep(0.1)
+            _pump(15)
+            continue
+        _connected = True
+        print('[RTD] Connected — starting quote polling')
+        pause = 1
+        try:
+            changed = _poll(rtd, wait)
+        except Exception as e:
+            print(f'[RTD] RefreshData error: {e}')
+            changed, pause = False, 15
+        _connected = False
+        try:
+            rtd.ServerTerminate()
+        except Exception:
+            pass
+        wait = RECONNECT_SEC if changed else min(wait * 2, RECONNECT_MAX_SEC)
+        _pump(pause)
+    # no CoUninitialize: it unloads RTDService.dll while thinkorswim's own threads in it are
+    # still winding down, and the process dies in an R6025 'pure virtual function call' dialog
+    print('[RTD] Thread stopped')
 
-    if rtd is None:
-        return
 
-    topic_id  = _PROBE_TOPIC + 1
-    topic_map: dict[int, tuple[str, str]] = {}
+def _poll(rtd, wait: float) -> bool:
+    """Subscribe the wanted contracts and keep _quotes current until stop(), or until no
+    quote has changed for `wait` seconds while options trade. Did any change?"""
+    global _spx
+    with _quotes_lock:
+        _quotes.clear()
+        _spx = (0.0, 0.0)
+
+    topics: dict[int, tuple[str, str]] = {_PROBE_TOPIC: ('SPX', 'last')}
+    seen: dict[int, float] = {}
     subscribed: set[str] = set()
+    since = time.time()
+    changed = full = False
 
-    def _subscribe_batch(symbols):
-        nonlocal topic_id
-        for sym in symbols:
-            if sym in subscribed:
-                continue
-            if topic_id + 2 > _MAX_TOPIC:
-                print('[RTD] topic ids used up: no more symbols this run')
-                return
-            for field, fname in [('bid', 'BID'), ('ask', 'ASK')]:
-                try:
-                    val = _value(rtd.ConnectData(topic_id, [fname, sym], True))
-                    topic_map[topic_id] = (sym, field)
-                    topic_id += 1
-                    if val is not None:
-                        try:
-                            fval = float(val)
-                            if fval > 0:
-                                with _quotes_lock:
-                                    q = _quotes.setdefault(sym, {})
-                                    q[field], q['t'] = fval, time.time()
-                        except (TypeError, ValueError):
-                            pass
-                except Exception as e:
-                    print(f'[RTD] ConnectData {sym}/{fname}: {e}')
-            subscribed.add(sym)
+    def take(tid: int, val):
+        """One answer: the first value of a topic is a snapshot, a different one a live
+        change (thinkorswim repeats unchanged values). A zero bid is a real quote."""
+        nonlocal changed
+        global _spx, _last_change
+        if tid not in topics or val is None or val == '':
+            return
+        sym, field = topics[tid]
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):          # 'N/A': no quote (any more)
+            fval = -1.0
+        ok = fval > 0 or (fval == 0 and field == 'bid')
+        now = time.time()
+        moved = ok and tid in seen and seen[tid] != fval
+        if field == 'last':
+            if ok:
+                _spx = (fval, now if moved else _spx[1])
+        else:
+            with _quotes_lock:
+                if ok:
+                    _quotes.setdefault(sym, {})[field] = fval
+                else:
+                    _quotes.get(sym, {}).pop(field, None)
+        if ok:
+            seen[tid] = fval
+        if moved and field != 'last':            # the SPX price alone isn't live option quotes
+            _last_change, changed = now, True
 
     while _running:
         pythoncom.PumpWaitingMessages()
 
-        with _pending_lock:
-            new_syms = list(_pending_symbols - subscribed)
-            _pending_symbols.clear()
-        if new_syms:
-            _subscribe_batch(new_syms)
+        with _wanted_lock:
+            new = _wanted - subscribed
+        if new and not full:
+            for sym in _unexpired(new, time.time()):
+                if len(topics) + 2 > _MAX_TOPIC:
+                    print('[RTD] topic ids used up: no more symbols on this connection')
+                    full = True
+                    break
+                for field, fname in (('bid', 'BID'), ('ask', 'ASK')):
+                    tid = _PROBE_TOPIC + len(topics)
+                    topics[tid] = (sym, field)
+                    try:
+                        take(tid, _value(rtd.ConnectData(tid, [fname, sym], True)))
+                    except Exception as e:
+                        print(f'[RTD] ConnectData {sym}/{fname}: {e}')
+            subscribed |= new
 
-        if not topic_map:
-            time.sleep(0.1)
-            continue
+        for tid, val in _refresh_pairs(rtd.RefreshData(0)):
+            take(tid, val)
 
-        try:
-            pairs = _refresh_pairs(rtd.RefreshData(0))
-            if pairs:
-                with _quotes_lock:
-                    for tid, val in pairs:
-                        if tid not in topic_map or val is None:
-                            continue
-                        sym, field = topic_map[tid]
-                        try:
-                            fval = float(val)
-                            if fval > 0:
-                                q = _quotes.setdefault(sym, {})
-                                q[field], q['t'] = fval, time.time()
-                        except (TypeError, ValueError):
-                            pass
-                    global _quote_count
-                    _quote_count = sum(1 for q in _quotes.values() if q)
-        except Exception as e:
-            print(f'[RTD] RefreshData error: {e}')
-            _connected = False
+        now = time.time()
+        silent = now - max(since, _last_change)
+        if subscribed and silent >= wait and options_trading(now):
+            print(f'[RTD] no quote has changed for {silent:.0f} s: connecting again')
             break
-
         time.sleep(0.1)
-
-    _connected = False
-    try:
-        rtd.ServerTerminate()
-    except Exception:
-        pass
-    # no CoUninitialize: it unloads RTDService.dll while thinkorswim's own threads in it are
-    # still winding down, and the process dies in an R6025 'pure virtual function call' dialog
-    print('[RTD] Thread stopped')
+    return changed

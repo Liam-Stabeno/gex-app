@@ -37,6 +37,10 @@ SESSION     = (dtime(9, 30), dtime(16, 15))
 SAVE_EVERY  = 10.0     # s between saves (and at each new minute)
 PUSH_EVERY  = 1.0      # s between SSE pushes
 SERIES      = ('call', 'put', '0dte_call', '0dte_put')
+# Prices are cents, but 8.7 + 0.2 is 8.899999999999999 in binary: without this, a trade exactly
+# a spread outside the quote was skipped (3.3% of 12/23/2026's 0DTE contracts) and one exactly
+# at the mid could land on a side (1%).
+EPS         = 1e-6
 
 _lock  = threading.Lock()
 _state = {'day': None, 'cum': dict.fromkeys(SERIES, 0.0), 'points': {k: [] for k in SERIES}}
@@ -64,14 +68,14 @@ def classify(bid, ask, prev_last, last) -> int | None:
     if not last or last <= 0 or bid is None or ask is None or not (ask > 0 and 0 <= bid <= ask):
         return None
     spread = ask - bid
-    if last > ask + spread or last < bid - spread:
+    if last > ask + spread + EPS or last < bid - spread - EPS:
         return None
     if last >= ask:
         return 1
     if last <= bid:
         return -1
     mid = (bid + ask) / 2
-    if last != mid:
+    if abs(last - mid) > EPS:
         return 1 if last > mid else -1
     if prev_last is None or last == prev_last:
         return 0
@@ -92,29 +96,31 @@ def _roll(day: str):
 
 
 def record_tick(symbol: str, bid, ask, last, volume, contract, ts: float | None = None,
-                data_dir: str | None = None):
+                data_dir: str | None = None) -> tuple | None:
     """One streamed option tick (bid/ask/last/volume filled from memory). `contract()` ->
     (side 'call'|'put', is_0dte, delta, spot) or None; only called when the tick is a
-    trade."""
+    trade. Returns the trade: (+1 bought / -1 sold, contracts, delta $ bought), or None when
+    there was none in the session or its side is unknown."""
     global _saved_at, _pushed_at
     ts = ts or time.time()
     prev = _last.get(symbol)
     _last[symbol] = (bid, ask, last, volume)
     if prev is None or volume is None or prev[3] is None or volume <= prev[3]:
-        return                     # quote-only tick, the first one seen, or the day's reset
+        return None                # quote-only tick, the first one seen, or the day's reset
     dt = datetime.fromtimestamp(ts, ET)
     if not _in_session(dt):
-        return
+        return None
     sign = classify(prev[0], prev[1], prev[2], last)
     if not sign:
-        return
+        return None
+    contracts = volume - prev[3]
     info = contract()
     if not info:
-        return
+        return sign, contracts, 0.0
     side, is_0dte, dl, spot = info
     if not dl or not spot or side not in ('call', 'put'):
-        return
-    notional = sign * (volume - prev[3]) * dl * 100 * spot
+        return sign, contracts, 0.0
+    notional = sign * contracts * dl * 100 * spot
     minute = int(ts // 60) * 60
     with _lock:
         day = dt.date().isoformat()
@@ -138,6 +144,7 @@ def record_tick(symbol: str, bid, ask, last, volume, contract, ts: float | None 
             msg = {'type': 'delta_flow', 'time': minute, **{k: _state['cum'][k] for k in SERIES}}
     if push:
         _sse_push(msg)
+    return sign, contracts, notional
 
 
 # ── persistence ──────────────────────────────────────────────────────────────────

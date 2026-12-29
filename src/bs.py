@@ -20,7 +20,7 @@ Public API:
         Greeks for a known vol (same for calls and puts).
 
     t_to_close(expiry_str, now=None) -> float
-        Years until 16:00 ET on the expiry date (decays intraday).
+        Years until the contract expires: the close on its expiry date (decays intraday).
 
     dte_to_t(expiry_str, today_str=None) -> float
         Convert 'YYYY-MM-DD' expiry to T in years (whole days; legacy).
@@ -158,19 +158,18 @@ def greeks(S: float, K: float, T: float, r: float, v: float) -> tuple[float, flo
 
 
 def t_to_close(expiry_str: str, now=None) -> float:
-    """Years (calendar, /365) from now until 16:00 ET on the expiry date.
+    """Years (calendar, /365) from now until the close on the expiry date (expiry.expires_at:
+    16:00 ET, 13:00 on an early-close day).
 
     Floors at 5 minutes so gamma stays finite into the close. Unlike dte_to_t,
     0DTE time decays through the session instead of being a fixed constant.
-    0 once 16:00 has passed: the option has expired. (The floor used to apply after
+    0 once the close has passed: the option has expired. (The floor used to apply after
     the close too, so expired 0DTE got huge gamma: a fake -351M wall on 2026-10-08.)
     """
-    from datetime import datetime, time as dtime, date
-    from zoneinfo import ZoneInfo
-    et = ZoneInfo('America/New_York')
-    now = now or datetime.now(et)
-    close = datetime.combine(date.fromisoformat(expiry_str), dtime(16, 0), et)
-    secs = (close - now).total_seconds()
+    from datetime import datetime
+    import expiry
+    now = now or datetime.now(expiry.ET)
+    secs = (expiry.expires_at(expiry_str) - now).total_seconds()
     if secs <= 0:
         return 0.0
     return max(secs, 300.0) / (365.0 * 24 * 3600)

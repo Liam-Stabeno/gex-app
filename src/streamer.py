@@ -27,6 +27,7 @@ import websocket
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from delta_flow import EPS
 from gex import get_access_token, SCHWAB_TIMEOUT
 
 _ET = ZoneInfo('America/New_York')
@@ -597,7 +598,7 @@ class SchwabStreamer:
         direction_certain  = False
         if bid is not None and ask is not None and last > 0 and ask > 0 and bid < ask:
             spread = ask - bid
-            if last > ask + spread or last < bid - spread:
+            if last > ask + spread + EPS or last < bid - spread - EPS:
                 pass                                   # a package leg: leave as None
             elif last >= ask:
                 direction, direction_certain = 'BUY',  True

@@ -44,7 +44,7 @@ def live(monkeypatch):
     for name in ("_live_iv", "_live_0dte", "_last_true_pin", "_true_pin_pending",
                  "_last_charm_flow", "_charm_map", "_level_state"):
         monkeypatch.setattr(bg, name, {})
-    monkeypatch.setattr(bg, "_live_log", {"at": 0.0, "quiet": False})
+    monkeypatch.setattr(bg, "_live_log", {"at": 0.0, "source": "schwab"})
     monkeypatch.setattr(bg, "_last_option_quote", time.time())
     return pushes
 
@@ -103,8 +103,57 @@ def test_quiet_option_stream_pauses_the_live_column(live, monkeypatch, capsys):
     assert "live 0DTE resumed" in capsys.readouterr().out
 
 
-def test_rtd_quotes_keep_it_live_without_the_schwab_stream(live, monkeypatch):
+TOS_CALL, TOS_PUT = ".SPXW261208C6800", ".SPXW261208P6800"
+
+
+@pytest.fixture
+def tos(live, monkeypatch):
+    """thinkorswim connected and quoting (the call at a 20 mid, Schwab's cache says 15)."""
+    t = bg.tos_rtd
+    monkeypatch.setattr(t, "is_enabled", lambda: True)
+    monkeypatch.setattr(t, "_connected", True)
+    monkeypatch.setattr(t, "_last_change", time.time())
+    monkeypatch.setattr(t, "_spx", (0.0, 0.0))
+    monkeypatch.setattr(t, "_quotes", {TOS_CALL: {"bid": 19.9, "ask": 20.1}, TOS_PUT: {"bid": 19.4, "ask": 19.6}})
+    bg._contract_meta[CALL]["tos_symbol"], bg._contract_meta[PUT]["tos_symbol"] = TOS_CALL, TOS_PUT
+    return t
+
+
+def test_schwab_first_thinkorswim_when_its_stream_goes_quiet(live, tos, monkeypatch, capsys):
+    assert bg.live_quote_source() == "schwab" and bg.live_gex_once() is True
+    assert zero_at(live[-1], K) == pytest.approx(expected_gex(15.0), rel=1e-9), "Schwab's quotes: the faster stream"
     monkeypatch.setattr(bg, "_last_option_quote", 0.0)
-    monkeypatch.setattr(bg.tos_rtd, "is_enabled", lambda: True)
-    monkeypatch.setattr(bg.tos_rtd, "_connected", True)
-    assert bg.live_gex_once() is True, "TOS RTD has its own connection: the Schwab stream's quiet doesn't apply"
+    assert bg.live_quote_source() == "tos" and bg.live_gex_once() is True
+    assert zero_at(live[-1], K) == pytest.approx(expected_gex(20.0), rel=1e-9)
+    assert "on thinkorswim's quotes" in capsys.readouterr().out
+
+
+def test_a_silent_thinkorswim_link_does_not_hold_off_the_pause(live, tos, monkeypatch, capsys):
+    """12/23: connected but frozen since 09:26. With Schwab's stream quiet too, the old quotes
+    were still pushed as live."""
+    monkeypatch.setattr(bg, "_last_option_quote", 0.0)
+    monkeypatch.setattr(tos, "_last_change", time.time() - tos.QUIET_SEC - 5)
+    assert tos._connected and bg.live_quote_source() is None
+    assert bg.live_gex_once() is False and live == []
+    assert "live 0DTE paused" in capsys.readouterr().out
+    monkeypatch.setattr(tos, "_last_change", time.time())
+    monkeypatch.setattr(tos, "is_enabled", lambda: False)
+    assert bg.live_quote_source() is None, "switched off: not used"
+
+
+def test_on_thinkorswim_a_contract_it_lacks_uses_the_chain_not_schwabs_old_quote(live, tos, monkeypatch):
+    monkeypatch.setattr(bg, "_last_option_quote", 0.0)
+    tos._quotes.clear()
+    for sym in (CALL, PUT):
+        bg._contract_meta[sym]["gamma"] = 0.004
+    assert bg.live_gex_once() is True
+    assert zero_at(live[-1], K) == pytest.approx(0.004 * (CALL_OI - PUT_OI) * 100 * SPOT, rel=1e-9)
+
+
+def test_on_thinkorswim_the_spot_is_its_own(live, tos, monkeypatch):
+    monkeypatch.setattr(tos, "_spx", (6803.0, time.time()))
+    bg.live_gex_once()
+    assert live[-1]["spot"] == SPOT, "Schwab's while its stream is live"
+    monkeypatch.setattr(bg, "_last_option_quote", 0.0)
+    bg.live_gex_once()
+    assert live[-1]["spot"] == 6803.0

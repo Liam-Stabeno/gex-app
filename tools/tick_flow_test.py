@@ -21,6 +21,7 @@ sys.path.insert(0, ROOT + r'\src')
 os.chdir(ROOT)
 import gex_stats  # noqa: E402
 import predictions as P  # noqa: E402
+from delta_flow import EPS  # noqa: E402
 
 OUT = os.path.join(tempfile.gettempdir(), 'tick_flow_minutes.csv')   # per-minute cache; delete to rebuild
 TODAY = pd.Timestamp.now(tz='America/New_York').date().isoformat()
@@ -43,19 +44,19 @@ def trades(day: str) -> pd.DataFrame:
     ok = (pa > 0) & (pb >= 0) & (pa >= pb)
     mid = (pb + pa) / 2
     tick = np.sign(last - tr['p_last']).fillna(0)
-    side = np.select([last >= pa, last <= pb, last > mid, last < mid], [1, -1, 1, -1], default=tick)
+    side = np.select([last >= pa, last <= pb, last > mid + EPS, last < mid - EPS], [1, -1, 1, -1], default=tick)
     tr['s'] = np.where(ok, side, 0)
     tr['at_quote'] = ok & ((last >= pa) | (last <= pb))
     spread = (pa - pb)
     # far outside the quote: usually one leg of a multi-leg order, priced as a package
-    tr['outside'] = ok & ((last > pa + spread) | (last < pb - spread))
+    tr['outside'] = ok & ((last > pa + spread + EPS) | (last < pb - spread - EPS))
     # the quote didn't move on the trade's tick: no stale-quote bias either way
     tr['stable'] = ok & (tr['bid'] == pb) & (tr['ask'] == pa)
     # the same classification against the quote on the trade's own tick (after it)
     b2, a2 = tr['bid'], tr['ask']
     ok2 = (a2 > 0) & (b2 >= 0) & (a2 >= b2)
     m2 = (b2 + a2) / 2
-    tr['s_after'] = np.where(ok2, np.select([last >= a2, last <= b2, last > m2, last < m2], [1, -1, 1, -1], default=tick), 0)
+    tr['s_after'] = np.where(ok2, np.select([last >= a2, last <= b2, last > m2 + EPS, last < m2 - EPS], [1, -1, 1, -1], default=tick), 0)
 
     sym = tr['symbol']
     tr['call'] = sym.str[12] == 'C'

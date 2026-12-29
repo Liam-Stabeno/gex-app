@@ -72,7 +72,10 @@ def test_classify_frame_matches_delta_flow():
              (1.0, 1.2, None, 1.15), (1.0, 1.2, None, 1.05), (1.0, 1.2, 1.0, 1.1), (1.0, 1.2, 1.2, 1.1),
              (1.0, 1.2, 1.1, 1.1), (1.0, 1.2, None, 1.1), (1.0, 1.2, None, 1.5), (1.0, 1.2, None, 0.7),
              (None, 1.2, None, 1.1), (1.0, 0.0, None, 0.5), (1.3, 1.2, None, 1.25), (1.0, 1.2, None, 0.0),
-             (0.0, 0.05, None, 0.05), (2.0, 2.0, None, 2.0)]
+             (0.0, 0.05, None, 0.05), (2.0, 2.0, None, 2.0),
+             # exactly a spread outside, and mids, where binary rounding used to decide
+             (8.5, 8.7, None, 8.9), (8.5, 8.7, None, 8.95), (0.3, 0.4, None, 0.2), (0.15, 0.25, 0.2, 0.2),
+             (0.7, 0.8, None, 0.75), (1.15, 1.25, 1.1, 1.2)]
     got = SF.classify_frame(*[[np.nan if c[i] is None else c[i] for c in cases] for i in range(4)])
     for c, g in zip(cases, got):
         want = delta_flow.classify(*c)

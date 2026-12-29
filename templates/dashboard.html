@@ -635,7 +635,7 @@
     <div id="rtd-bar">
         <span id="rtd-status-dot"></span>
         <span id="rtd-status-text">TOS RTD: checking...</span>
-        <label class="rtd-toggle" title="Toggle TOS RTD as options quote source">
+        <label class="rtd-toggle" title="thinkorswim's quotes as the live GEX's backup, used when Schwab's option stream goes quiet (Schwab's is slightly faster)">
             <input type="checkbox" id="rtd-toggle-input" onchange="onRtdToggle()">
             <span class="rtd-slider"></span>
         </label>
@@ -2994,13 +2994,13 @@
             const head = (slot, html) => { const el = document.getElementById(`head-${symbol}-${slot}`); if (el) el.innerHTML = html; };
             head('zero', has0
                 ? `<b>0DTE</b> · <span class="${t0 ? 'red-day' : ''}">${fmtOdteDate(data.odte_date)}${t0 ? ' · ' + t0.join(' · ') : ''}</span> · ${tot(zTotal)} · live<br>${lv(data.levels_0dte || {})}`
-                : "<b>0DTE</b> · none right now (today's expired at 16:00)");
+                : `<b>0DTE</b> · ${noOdteWhy()}`);
             head('later', n
                 ? `<b>LATER</b> · ${through} · ${n} expiration${n > 1 ? 's' : ''} · ${tot(lTotal)}<br>${lv(keyLevels(strikes, lNet, spot))}`
                 : '<b>LATER</b> · waiting for the chain');
 
             renderGexChart(symbol, 'zero', has0 ? { strikes, net_gex: zNet }
-                : { strikes: [], net_gex: [], emptyText: "No 0DTE expiration right now (today's expired at 16:00)" }, spot);
+                : { strikes: [], net_gex: [], emptyText: `0DTE: ${noOdteWhy()}` }, spot);
             renderGexChart(symbol, 'later', n ? { strikes, net_gex: lNet } : { strikes: [], net_gex: [] }, spot);
             pairGexCharts(symbol);
             fitGexPanel(key, _gexStrikeCount[`${symbol}-zero`] || 40);
@@ -3114,7 +3114,7 @@
             if (!sub) return;
             const canvas = document.getElementById(`charm-canvas-${symbol}`);
             if (!m) {
-                sub.textContent = 'Waiting for the live 0DTE (from the open; today\'s expired at 16:00)';
+                sub.textContent = `Live 0DTE: ${noOdteWhy()}`;
                 if (charmCharts[symbol]) { charmCharts[symbol].destroy(); delete charmCharts[symbol]; }
                 return;
             }
@@ -3614,7 +3614,7 @@
             }
 
             // Feed 0DTE expiry date into the countdown clock (use SPX as authoritative)
-            if (symbol === 'SPX' && data.odte_date) setOdteDate(data.odte_date);
+            if (symbol === 'SPX') setOdteDate(data.odte_date, data.odte_expires);
 
             if (symbol === 'SPX') renderGexUnitNote();
 
@@ -3924,6 +3924,27 @@
 
         // ── TOS RTD toggle ────────────────────────────────────────────────────
 
+        // ── RTD LABEL START (tests/rtd_label.test.js) ──
+        // "LIVE" only while thinkorswim's quotes are changing: a silent link stays connected.
+        function rtdLabel(s) {
+            const GREEN = '#00ff88', ORANGE = '#ff8800', GREY = '#8a8a9c';
+            const at = s.last_change ? new Date(s.last_change * 1000).toLocaleTimeString('en-US',
+                { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }) + ' ET' : null;
+            const link = !s.registered ? ['TOS RTD: not detected', GREY]
+                : !s.enabled   ? ['TOS RTD: off', GREY]
+                : !s.connected ? ['TOS RTD: not connected', ORANGE]
+                : s.live       ? [`TOS RTD: LIVE (backup) · ${s.quote_count || 0} symbols`, GREEN]
+                : !s.trading   ? ['TOS RTD: idle, options closed', GREY]
+                : at           ? [`TOS RTD: NO UPDATES since ${at}, reconnecting`, ORANGE]
+                :                ['TOS RTD: connected, no quotes yet', ORANGE];
+            const quotes = s.source === 'schwab' ? ['GEX quotes: Schwab, live', GREEN]
+                : s.source === 'tos' ? ['GEX quotes: thinkorswim (Schwab quiet)', ORANGE]
+                : s.trading ? ['GEX quotes: none live, 1-min chain only', ORANGE]
+                : ['', GREY];
+            return { link: link[0], linkColor: link[1], quotes: quotes[0], quotesColor: quotes[1] };
+        }
+        // ── RTD LABEL END ──
+
         function applyRtdStatus(s) {
             const dot  = document.getElementById('rtd-status-dot');
             const text = document.getElementById('rtd-status-text');
@@ -3932,33 +3953,13 @@
             if (!dot) return;
 
             // Sync toggle checkbox without triggering onchange
-            chk.checked = s.enabled;
-
-            if (!s.registered) {
-                dot.style.background  = '#333';
-                text.style.color      = '#8a8a9c';
-                text.textContent      = 'TOS RTD: not detected';
-                chk.disabled          = true;
-                qtext.textContent     = '';
-            } else if (!s.connected) {
-                dot.style.background  = '#ff8800';
-                text.style.color      = '#ff8800';
-                text.textContent      = 'TOS RTD: registered, not connected';
-                chk.disabled          = false;
-                qtext.textContent     = '';
-            } else if (!s.enabled) {
-                dot.style.background  = '#555';
-                text.style.color      = '#9a9aac';
-                text.textContent      = 'TOS RTD: disabled (using Schwab)';
-                chk.disabled          = false;
-                qtext.textContent     = s.quote_count ? `${s.quote_count} symbols ready` : '';
-            } else {
-                dot.style.background  = '#00ff88';
-                text.style.color      = '#00ff88';
-                text.textContent      = `TOS RTD: LIVE · ${s.quote_count || 0} symbols`;
-                chk.disabled          = false;
-                qtext.textContent     = s.quote_count ? '' : 'warming up...';
-            }
+            chk.checked  = s.enabled;
+            chk.disabled = !s.registered;
+            const l = rtdLabel(s);
+            dot.style.background = text.style.color = l.linkColor;
+            text.textContent     = l.link;
+            qtext.style.color    = l.quotesColor;
+            qtext.textContent    = l.quotes;
         }
 
         async function fetchRtdStatus() {
@@ -4569,10 +4570,17 @@
 
         let _odteDate = null;   // "YYYY-MM-DD" set from GEX data
 
-        function setOdteDate(isoDate) {
-            if (isoDate && isoDate !== _odteDate) {
-                _odteDate = isoDate;
-            }
+        let _odteExpires = null;   // epoch s those contracts expire: the close, 13:00 ET on early-close days
+
+        // why there is no 0DTE on the page: expired by its expiration date, or not listed yet
+        function noOdteWhy() {
+            if (_odteExpires && Date.now() < _odteExpires * 1000) return "waiting for today's open interest (Schwab lists 0 overnight)";
+            return "none right now (today's expired at the close)";
+        }
+
+        function setOdteDate(isoDate, expires) {
+            if (isoDate) _odteDate = isoDate;
+            if (expires) _odteExpires = expires;
         }
 
         function _etNow() {
@@ -4618,14 +4626,15 @@
             // Countdown to expiry
             const timerEl = document.getElementById('odte-countdown-timer');
             const expDate = _odteDate || et.dateStr;   // default to today if no GEX data yet
-            const expMs   = (() => {
-                // 16:00:00 ET on expDate
+            const expMs   = _odteExpires ? _odteExpires * 1000 : (() => {
+                // no GEX data yet: 16:00:00 ET on expDate
                 const etStr  = `${expDate}T16:00:00`;
                 const probe  = new Date(etStr).getTime();
                 const etLocal= new Date(new Date(probe).toLocaleString('en-US', { timeZone: 'America/New_York' }));
                 return probe - (etLocal - new Date(probe));
             })();
             const diffMs  = expMs - Date.now();
+            if (diffMs <= 0 && totalMin >= 9*60+30) { phase.textContent = 'CLOSED'; phase.className = 'odte-session-phase phase-closed'; }
 
             if (diffMs <= 0) {
                 timerEl.textContent = 'EXPIRED';
@@ -4797,11 +4806,13 @@
      Adds its own "ROLLING PROFILE" section right after #gex-grid.
 
      Four charts side by side on one strike scale. Each has its own time frame
-     (defaults 3 min · 15 min · 30 min · Session) and its own Volume / Flow GEX switch.
+     (defaults 3 min · 15 min · 30 min · Session) and its own Volume / Flow GEX / Bought-Sold switch.
      Volume   = 0DTE contracts traded per strike in the window.
      Flow GEX = that volume × gamma × 100 × spot: the gamma that changed hands at each
                 strike. Volume can't tell opening from closing trades, so this shows where
                 gamma is trading now, not the open-interest GEX in the panels above.
+     Bought / Sold = contracts bought minus sold per strike, each trade judged by whether it hit
+                the ask or the bid (src/delta_flow.py). Right of zero: net bought; left: net sold.
 ═══════════════════════════════════════════════════════════════════════ -->
 <style>
   .rp-grid { grid-template-columns: 1fr; }
@@ -4836,7 +4847,7 @@
   .rp-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .rp-col + .rp-col { border-left: 1px solid #1e1e2e; padding-left: 10px; }
   .rp-col-head { display: flex; justify-content: space-between; align-items: center;
-                 gap: 6px; cursor: zoom-in; }
+                 flex-wrap: wrap; gap: 6px; cursor: zoom-in; }
   .rp-col-sub { display: flex; justify-content: space-between; gap: 6px; font-size: 11px;
                 margin: 4px 0 2px; white-space: nowrap; }
   .rp-col-tot { color: #b0b0c0; overflow: hidden; text-overflow: ellipsis; }
@@ -4874,9 +4885,10 @@
   const RP_SOLO       = typeof PANEL !== 'undefined' && PANEL === 'rp1';
   const RP_ARGS       = new URLSearchParams(RP_SOLO && typeof location !== 'undefined' ? location.search : '');
   const RP_KEY        = RP_SOLO ? `-solo${RP_ARGS.get('inst') || 1}` : '';   // its saved settings' key
-  const RP_COLS       = RP_SOLO ? [[RP_ARGS.get('w') || '180', RP_ARGS.get('m') === 'gex' ? 'gex' : 'vol']]
+  const RP_COLS       = RP_SOLO ? [[RP_ARGS.get('w') || '180', RP_ARGS.get('m') || 'vol']]
                                 : [['180', 'vol'], ['900', 'vol'], ['1800', 'vol'], ['session', 'vol']];   // defaults
-  const RP_MODES      = [['vol', 'Volume'], ['gex', 'Flow GEX']];
+  const RP_MODES      = [['vol', 'Volume'], ['gex', 'Flow GEX'], ['side', 'Bought / Sold']];
+  const isMode        = m => RP_MODES.some(([k]) => k === m);
 
   const load = (k, dflt) => { try { return localStorage.getItem(k) ?? dflt; } catch (_) { return dflt; } };
   const save = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
@@ -4887,7 +4899,7 @@
     try { saved = JSON.parse(load('rpCols' + RP_KEY, 'null')); } catch (_) {}
     return RP_COLS.map(([w, m], i) => {
       const s = (Array.isArray(saved) && saved[i]) || {};
-      return { w: RP_WINDOWS.some(([k]) => k === s.w) ? s.w : w, m: s.m === 'gex' || s.m === 'vol' ? s.m : m };
+      return { w: RP_WINDOWS.some(([k]) => k === s.w) ? s.w : w, m: isMode(s.m) ? s.m : isMode(m) ? m : 'vol' };
     });
   }
 
@@ -4912,7 +4924,7 @@
   const viewBounds  = () => [Math.floor((rpSpot - rpRange) / 5) * 5, Math.ceil((rpSpot + rpRange) / 5) * 5];
   const currentView = () => rpView || viewBounds();
   const windowLabel = w => (RP_WINDOWS.find(([k]) => k === w) || [0, ''])[1];
-  const modeLabel   = m => m === 'gex' ? 'FLOW GEX' : 'VOLUME';
+  const modeLabel   = m => (RP_MODES.find(([k]) => k === m) || [0, ''])[1].toUpperCase();
   const modalOpen   = () => rpModal && typeof modalCJSChart !== 'undefined' && modalCJSChart === rpModal.chart;
   const allCharts   = () => [...rpCharts, ...(modalOpen() ? [rpModal.chart] : [])];
   const fetchUrl    = () => `/api/rolling_profile/${RP_SYMBOL}?windows=${[...new Set(rpCols.map(c => c.w))].join(',')}`;
@@ -4930,7 +4942,7 @@
         <div class="rp-col">
           <div class="rp-col-head" id="rp-head-${i}" title="Double-click to expand">
             <select id="rp-win-${i}" class="rp-select" title="Time frame">${opts}</select>
-            <div class="rp-mode" title="Volume: contracts traded. Flow GEX: volume × gamma × 100 × spot — where gamma is changing hands (can't tell opening from closing trades).">${modes}</div>
+            <div class="rp-mode" title="Volume: contracts traded. Flow GEX: volume × gamma × 100 × spot — where gamma is changing hands (can't tell opening from closing trades). Bought / Sold: contracts bought minus sold, by whether each trade hit the ask or the bid. It shows who is pushing now; it hasn't predicted the next move.">${modes}</div>
           </div>
           <div class="rp-col-sub">
             <span class="rp-col-tot"><span class="rp-c">C <b id="rp-ctot-${i}">—</b></span>
@@ -5018,6 +5030,22 @@
     },
   };
 
+  // Bought / Sold: a zero line, with what each side of it means.
+  const rpSideGuide = {
+    id: 'rpSideGuide',
+    beforeDatasetsDraw(chart) {
+      if (chart._rpMode !== 'side') return;
+      const x = chart.scales.x.getPixelForValue(0), { left, right, top, bottom } = chart.chartArea, c = chart.ctx;
+      c.save();
+      c.strokeStyle = '#6a6a80'; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(x, top); c.lineTo(x, bottom); c.stroke();
+      c.fillStyle = '#9a9aac'; c.font = "10px 'Courier New', monospace"; c.textBaseline = 'top';
+      c.textAlign = 'left';  c.fillText('◂ SOLD', left + 4, top + 4);
+      c.textAlign = 'right'; c.fillText('BOUGHT ▸', right - 4, top + 4);
+      c.restore();
+    },
+  };
+
   // A zoom or pan in any chart moves every chart to the same strikes.
   function syncView({ chart }) {
     rpView = [chart.scales.y.min, chart.scales.y.max];
@@ -5068,8 +5096,11 @@
           tooltip: {
             callbacks: {
               title: items => `Strike ${items[0].parsed.y}`,
-              label: item => `${item.dataset.label}: ` + (item.chart._rpMode === 'gex'
-                ? fmtK(item.parsed.x) : item.parsed.x.toLocaleString('en-US')),
+              label: item => {
+                const n = v => v.toLocaleString('en-US'), v = item.parsed.x, mode = item.chart._rpMode;
+                if (mode === 'side') return `${item.dataset.label}: ${n(item.raw.b)} bought · ${n(item.raw.s)} sold · net ${v < 0 ? '−' : '+'}${n(Math.abs(v))}`;
+                return `${item.dataset.label}: ` + (mode === 'gex' ? fmtK(v) : n(v));
+              },
             },
           },
           zoom: {
@@ -5080,7 +5111,7 @@
           },
         },
       },
-      plugins: [rpSpotLine],
+      plugins: [rpSpotLine, rpSideGuide],
     });
   }
 
@@ -5104,6 +5135,29 @@
     return { calls, puts, cTot, pTot };
   }
 
+  // Bought minus sold per strike, the $ of delta that adds up to (calls bought and puts sold are
+  // bullish) and the share of the volume whose side is unknown. null: no trade classed yet.
+  function sideSeries(d) {
+    if (!d || !d.strikes || d.spot == null || !d.call_bought) return null;
+    const [lo, hi] = currentView();
+    const s = { calls: [], puts: [], cTot: 0, pTot: 0, delta: 0, max: 0 };
+    let known = 0, vol = 0;
+    d.strikes.forEach((k, i) => {
+      if (Math.abs(k - d.spot) > RP_DATA_PTS) return;
+      const cb = d.call_bought[i], cs = d.call_sold[i], pb = d.put_bought[i], ps = d.put_sold[i];
+      s.calls.push({ x: cb - cs, y: k, b: cb, s: cs });
+      s.puts.push({ x: pb - ps, y: k, b: pb, s: ps });
+      if (k < lo || k > hi) return;
+      s.cTot += cb - cs; s.pTot += pb - ps; s.delta += d.net_delta[i];
+      s.max = Math.max(s.max, Math.abs(cb - cs), Math.abs(pb - ps));
+      known += cb + cs + pb + ps;
+      vol += d.call[i] + d.put[i];
+    });
+    if (!known) return null;
+    s.unclear = vol > known ? Math.round(100 * (vol - known) / vol) : 0;
+    return s;
+  }
+
   // Push data into a chart. The strikes follow spot unless the user has zoomed or
   // panned, in which case every chart keeps that view until it's reset.
   function applySeries(chart, s, mode) {
@@ -5114,6 +5168,10 @@
       chart.options.scales.y.min = lo;
       chart.options.scales.y.max = hi;
     }
+    const x = chart.options.scales.x, side = mode === 'side';
+    x.reverse = !side;                       // bought to the right, sold to the left, zero in the middle
+    x.min = side && s ? -s.max * 1.08 || -1 : undefined;
+    x.max = side && s ? s.max * 1.08 || 1 : undefined;
     chart.data.datasets[0].data = s ? s.calls : [];
     chart.data.datasets[1].data = s ? s.puts : [];
     chart.update('none');
@@ -5127,7 +5185,7 @@
 
   function renderColumn(i, d) {
     const { w, m } = rpCols[i];
-    const s = seriesFor(d, m);
+    const side = m === 'side', s = side ? sideSeries(d) : seriesFor(d, m);
     const chart = rpCharts[i] ||= makeRollingChart(document.getElementById(`rp-canvas-${i}`));
     applySeries(chart, s, m);
     if (modalOpen() && rpModal.col === i) applySeries(rpModal.chart, s, m);
@@ -5139,21 +5197,32 @@
     const net   = document.getElementById(`rp-net-${i}`);
     if (!s) {
       empty.style.display = 'flex';
-      empty.textContent = d && d.spot != null ? 'Collecting snapshots…' : 'Waiting for 0DTE data…';
+      empty.textContent = !d || d.spot == null ? 'Waiting for 0DTE data…'
+                        : side && d.strikes.length ? 'No bought / sold trades in this window yet' : 'Collecting snapshots…';
       ctot.textContent = ptot.textContent = '—';
       net.textContent = span.textContent = '';
       return;
     }
     empty.style.display = 'none';
-    const gex = m === 'gex';
-    ctot.textContent = fmtK(s.cTot);
-    ptot.textContent = fmtK(s.pTot);
-    net.textContent  = gex ? `Net ${fmtSigned(s.cTot - s.pTot)}` : '';   // dealer sign: calls +, puts −
-    net.className    = gex ? (s.cTot >= s.pTot ? 'rp-c' : 'rp-p') : '';
+    const gex = m === 'gex', lean = side ? s.delta : s.cTot - s.pTot;
+    ctot.textContent = side ? fmtSigned(s.cTot) : fmtK(s.cTot);
+    ptot.textContent = side ? fmtSigned(s.pTot) : fmtK(s.pTot);
+    net.textContent  = side ? `${lean >= 0 ? 'Bullish' : 'Bearish'} ${fmtSigned(lean)}`
+                     : gex ? `Net ${fmtSigned(lean)}` : '';              // dealer sign: calls +, puts −
+    net.className    = gex || side ? (lean >= 0 ? 'rp-c' : 'rp-p') : '';
+    net.title        = side ? '$ of SPX delta customers bought (+) or sold (−) at the strikes shown: calls bought and puts sold are bullish, calls sold and puts bought bearish' : '';
     span.className   = 'rp-col-span' + (d.partial ? ' rp-warn' : '');
     span.textContent = w === 'session' ? `since 9:30 · ${fmtDur(d.covered_sec)}`
                      : d.partial ? `only ${fmtDur(d.covered_sec)} of history`
                      : `actual ${fmtDur(d.covered_sec)}`;
+    span.title       = '';
+    if (side) {
+      const unclear = `${s.unclear}% unclear`, many = s.unclear >= 50;
+      span.title = `${span.textContent} · ${unclear}: traded at the middle of the quote or far outside it, or while the app was off`;
+      if (many) span.className = 'rp-col-span rp-warn';
+      // four charts abreast have room for one of the two
+      span.textContent = RP_SOLO ? `${span.textContent} · ${unclear}` : d.partial && !many ? `only ${fmtDur(d.covered_sec)}` : unclear;
+    }
   }
 
   // the page's GEX unit toggle: redraw Flow GEX in the new unit

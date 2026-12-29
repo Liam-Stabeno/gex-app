@@ -8,6 +8,8 @@ import numpy as np
 from datetime import datetime
 from dotenv import load_dotenv
 
+from expiry import ET, by_expiration, drop_expired    # noqa: F401  (drop_expired: used by background)
+
 # (connect, read) seconds for every Schwab REST call. Without it a request that
 # never gets an answer blocks its loop forever (seen 2026-10-06: 37 min freeze).
 SCHWAB_TIMEOUT = (5, 20)
@@ -75,21 +77,6 @@ def confirmed_pick(pick, current, pending: dict, now: float, hold: float = TRUE_
         return pick
     return current
 
-
-def drop_expired(chain: dict, now=None) -> dict:
-    """The chain without contracts that already expired today. After 16:00 ET Schwab
-    still lists the day's expiry (OI intact, gamma huge as T -> 0), which put a fake
-    -351M wall at 7765 into the levels, heatmap and after-hours view on 2026-10-08."""
-    from zoneinfo import ZoneInfo
-    from datetime import time as dtime
-    now = now or datetime.now(ZoneInfo('America/New_York'))
-    if now.time() < dtime(16, 0):
-        return chain
-    today = now.date().isoformat()
-    out = dict(chain)
-    for side in ('callExpDateMap', 'putExpDateMap'):
-        out[side] = {k: v for k, v in (chain.get(side) or {}).items() if k.split(':')[0] > today}
-    return out
 
 load_dotenv()
 
@@ -279,9 +266,10 @@ def fetch_option_chain(symbol: str, access_token: str,
     window → hits Schwab's body-size limit at 200.  SPY/QQQ are safe at 200.
     """
     from datetime import timedelta
-    today    = datetime.now().strftime("%Y-%m-%d")
-    tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
-    to_date  = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
+    now_et   = datetime.now(ET)         # New York's date: this PC's is a day behind until 03:00 ET
+    today    = now_et.strftime("%Y-%m-%d")
+    tomorrow = (now_et + timedelta(days=1)).strftime("%Y-%m-%d")
+    to_date  = (now_et + timedelta(days=30)).strftime("%Y-%m-%d")
 
     params = {
         "symbol": symbol,
@@ -313,8 +301,8 @@ def fetch_option_chain(symbol: str, access_token: str,
         print(f"Option chain fetch failed: {response.text}")
         response.raise_for_status()
 
-    data = response.json()
-    return data
+    # every contract under the expiration date in its own symbol: ':0' = expires today
+    return by_expiration(response.json())
 
 
 def parse_gex(chain: dict) -> pd.DataFrame:

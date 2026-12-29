@@ -32,6 +32,14 @@ Endpoint
 
 "session" = cumulative volume since the open. Each result carries `gamma` per strike
 (today's 0DTE, from background.zero_dte_gamma) so the UI can show Flow GEX.
+
+Bought / Sold
+-------------
+Each streamed 0DTE trade is classed by delta_flow (at the ask = bought, at the bid = sold) and
+counted here per strike: `call_bought`, `call_sold`, `put_bought`, `put_sold`, and `net_delta`,
+the $ of delta customers bought (Δ FLOW's number, by strike). Saved in the same snapshots
+(key "b"), so a restart carries on from the last one. What the volume has beyond bought + sold
+is unclear: mid prints, legs of packages, trades while the app was down.
 """
 
 import json
@@ -64,7 +72,7 @@ KEEP_DAYS = None                 # keep forever (finished days are gzipped by ge
 STREAM_SNAPSHOT_SEC = 5          # snapshot cadence while streamed volume is arriving
 
 _lock = threading.Lock()
-_buffers: dict[str, deque] = {}  # sym -> deque[(ts, {strike: [call, put]}, spot)]
+_buffers: dict[str, deque] = {}  # sym -> deque[(ts, {strike: [call, put]}, spot, {strike: SIDES row})]
 _loaded: set[str] = set()        # symbols whose day file has been read back
 
 # Live per-contract cumulative 0DTE volume, fed by chain fetches (full book, every
@@ -72,6 +80,9 @@ _loaded: set[str] = set()        # symbols whose day file has been read back
 # are built from this, so both sources land in one consistent series.
 _contracts: dict[str, dict[str, list]] = {}  # sym -> {contract: [strike, side_idx, vol]}
 _contracts_day: dict[str, object] = {}       # sym -> ET date the contract state belongs to
+SIDES = ("call_bought", "call_sold", "put_bought", "put_sold", "net_delta")
+_signed: dict[str, dict[float, list]] = {}   # sym -> {strike: SIDES row}, the day so far
+_signed_day: dict[str, object] = {}          # sym -> ET date it belongs to
 _seeded: set[str] = set()                    # symbols with a chain fetch today (stream needs it)
 _spot: dict[str, float] = {}                 # sym -> latest underlying price
 _dirty: set[str] = set()                     # symbols with stream updates since last snapshot
@@ -151,14 +162,15 @@ def _day_file(sym: str, ts: float) -> Path:
     return DATA_DIR / f"rolling_profile_{sym}_{_et_date(ts).isoformat()}.jsonl"
 
 
-def _append_line(sym: str, ts: float, snap: dict, spot) -> None:
+def _append_line(sym: str, ts: float, snap: dict, spot, signed: dict) -> None:
     if not PERSIST:
         return
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        line = json.dumps({"ts": ts, "spot": spot,
-                           "v": {f"{k:g}": cp for k, cp in snap.items()}},
-                          separators=(",", ":"))
+        row = {"ts": ts, "spot": spot, "v": {f"{k:g}": cp for k, cp in snap.items()}}
+        if signed:
+            row["b"] = {f"{k:g}": [*r[:4], round(r[4])] for k, r in signed.items()}
+        line = json.dumps(row, separators=(",", ":"))
         with open(_day_file(sym, ts), "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError as e:
@@ -197,11 +209,12 @@ def _load_today(sym: str, now: float) -> deque:
                     row = json.loads(raw)
                     ts = float(row["ts"])
                     snap = {float(k): [int(cp[0]), int(cp[1])] for k, cp in row["v"].items()}
+                    signed = {float(k): (*(int(x) for x in r[:4]), float(r[4])) for k, r in row.get("b", {}).items()}
                 except (ValueError, KeyError, TypeError, IndexError):
                     bad += 1
                     continue
                 if not buf or ts > buf[-1][0]:
-                    buf.append((ts, snap, row.get("spot")))
+                    buf.append((ts, snap, row.get("spot"), signed))
     except OSError as e:
         print(f"[rolling_profile] reload failed: {e}")
     # keep the last KEEP_SEC of the session (relative to the last saved snapshot,
@@ -214,6 +227,17 @@ def _load_today(sym: str, now: float) -> deque:
     return buf
 
 
+_NO_TRADES = (0, 0, 0, 0, 0.0)
+
+
+def _signed_today(sym: str, day) -> dict[float, list]:
+    """Caller holds _lock. The day's bought / sold per strike; a new day starts empty."""
+    if _signed_day.get(sym) != day:
+        _signed_day[sym] = day
+        _signed[sym] = {}
+    return _signed[sym]
+
+
 def _ensure_loaded(sym: str, now: float) -> None:
     """Caller holds _lock."""
     if sym in _loaded:
@@ -221,6 +245,11 @@ def _ensure_loaded(sym: str, now: float) -> None:
     _loaded.add(sym)
     _cleanup_old(sym, now)
     disk = _load_today(sym, now)
+    saved = next((r for r in reversed(disk) if r[3]), None)
+    if saved and _signed_day.get(sym) in (None, _et_date(saved[0])):   # carry on from the last run's counts
+        mine = _signed_today(sym, _et_date(saved[0]))
+        for k, row in saved[3].items():
+            mine[k] = [a + b for a, b in zip(row, mine.get(k, _NO_TRADES))]
     mem = _buffers.get(sym)
     if mem:                      # keep anything recorded before the reload, newest wins
         cutoff = mem[0][0]
@@ -279,6 +308,20 @@ def record_stream_volume(symbol: str, contract: str, strike: float, side: str,
         state[contract] = [float(strike), 0 if side == "call" else 1, vol]
         _dirty.add(sym)
     _ensure_stream_thread()
+
+
+def record_trade(symbol: str, strike: float, side: str, sign: int, contracts, net_delta: float = 0.0,
+                 ts: float | None = None) -> None:
+    """Count one streamed 0DTE trade as bought (sign > 0) or sold at its strike."""
+    ts = ts or time.time()
+    if not _in_session(ts):
+        return
+    sym = _norm(symbol)
+    with _lock:
+        row = _signed_today(sym, _et_date(ts)).setdefault(float(strike), list(_NO_TRADES))
+        row[(0 if side == "call" else 2) + (0 if sign > 0 else 1)] += _to_int(contracts)
+        row[4] += net_delta
+        _dirty.add(sym)
 
 
 def update_spot(symbol: str, price) -> None:
@@ -346,10 +389,11 @@ def _append_snapshot(sym: str, ts: float, snap: dict, spot) -> None:
         buf.clear()                                # new session — cumulative volume reset
     if buf and ts <= buf[-1][0]:
         return                                     # out-of-order / duplicate
-    buf.append((ts, snap, spot))
+    signed = {k: tuple(r) for k, r in _signed_today(sym, _et_date(ts)).items()}
+    buf.append((ts, snap, spot, signed))
     while buf and buf[0][0] < ts - KEEP_SEC:
         buf.popleft()
-    _append_line(sym, ts, snap, spot)
+    _append_line(sym, ts, snap, spot, signed)
 
 
 SESSION = 0                      # window_sec meaning "since the open"
@@ -377,6 +421,12 @@ def _with_gamma(out: dict, gamma: dict) -> dict:
     return out
 
 
+def _sides(strikes: list, latest: dict, base: dict) -> dict:
+    """{SIDES name: [per strike]} between two snapshots' counts."""
+    rows = [[a - b for a, b in zip(latest.get(k, _NO_TRADES), base.get(k, _NO_TRADES))] for k in strikes]
+    return {name: [r[i] for r in rows] for i, name in enumerate(SIDES)}
+
+
 def rolling(symbol: str, window_sec: int, now: float | None = None) -> dict:
     """Call/put volume per strike traded in the last `window_sec` seconds; SESSION (0):
     since the open (the snapshots hold cumulative volume, so that's the latest one)."""
@@ -386,7 +436,7 @@ def rolling(symbol: str, window_sec: int, now: float | None = None) -> dict:
         buf = list(_buffers.get(sym) or [])
 
     if window_sec == SESSION and buf:
-        latest_ts, latest, spot = buf[-1]
+        latest_ts, latest, spot, signed = buf[-1]
         open_ts = datetime.combine(datetime.fromtimestamp(latest_ts, ET).date(), SESSION_OPEN, ET).timestamp()
         strikes = sorted(latest)
         return {
@@ -394,25 +444,22 @@ def rolling(symbol: str, window_sec: int, now: float | None = None) -> dict:
             "partial": False, "spot": spot,
             "updated": datetime.fromtimestamp(latest_ts, ET).strftime("%H:%M:%S"),
             "strikes": strikes, "call": [latest[k][0] for k in strikes], "put": [latest[k][1] for k in strikes],
+            **_sides(strikes, signed, {}),
         }
 
     if len(buf) < 2:
         return {"symbol": sym, "window_sec": window_sec, "covered_sec": 0,
                 "partial": True, "spot": buf[-1][2] if buf else None,
-                "updated": None, "strikes": [], "call": [], "put": []}
+                "updated": None, "strikes": [], "call": [], "put": [], **_sides([], {}, {})}
 
-    latest_ts, latest, spot = buf[-1]
+    latest_ts, latest, spot, signed = buf[-1]
     target = latest_ts - window_sec
 
-    base = None
-    for ts, snap, _ in reversed(buf[:-1]):        # newest snapshot at/before target
-        if ts <= target:
-            base = (ts, snap)
-            break
+    base = next((r for r in reversed(buf[:-1]) if r[0] <= target), None)   # newest snapshot at/before target
     partial = base is None
     if partial:                                    # not enough history yet — use oldest
-        base = (buf[0][0], buf[0][1])
-    base_ts, base_snap = base
+        base = buf[0]
+    base_ts, base_snap, _, base_signed = base
 
     strikes, call, put = [], [], []
     for k in sorted(latest):
@@ -435,6 +482,7 @@ def rolling(symbol: str, window_sec: int, now: float | None = None) -> dict:
         "strikes": strikes,
         "call": call,
         "put": put,
+        **_sides(strikes, signed, base_signed),
     }
 
 
@@ -447,6 +495,8 @@ def _reset_for_tests() -> None:
         _seeded.clear()
         _spot.clear()
         _dirty.clear()
+        _signed.clear()
+        _signed_day.clear()
 
 
 rolling_bp = Blueprint("rolling_profile", __name__)

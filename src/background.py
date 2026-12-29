@@ -35,6 +35,7 @@ import flow_alerts
 import market_recorder
 import rolling_profile
 import sse
+import expiry
 import tos_rtd
 
 _SRC_DIR     = os.path.dirname(os.path.abspath(__file__))
@@ -125,7 +126,7 @@ def _record_charm(sym: str, spot: float, cmap: dict, contracts: list, flow_all: 
     now = time.time()
     et = datetime.now(_ET)
     if (now - _charm_recorded.get(sym, 0) < CHARM_RECORD_EVERY_SEC or et.weekday() >= 5
-            or not (dtime(9, 30) <= et.time() < dtime(16, 0))):
+            or et.time() < dtime(9, 30) or expiry.is_expired(et.date().isoformat(), et)):
         return
     _charm_recorded[sym] = now
     path = os.path.join(_DATA_DIR, f'charm_map_{sym}_{et.date().isoformat()}.jsonl')
@@ -141,7 +142,7 @@ def _record_gex_grid(sym: str, raw_df, spot: float):
     if now - _grid_last_ts.get(sym, 0) < GRID_INTERVAL_SEC:
         return
     et = datetime.now(_ET)
-    if et.weekday() >= 5 or not (dtime(9, 30) <= et.time() < dtime(16, 0)):
+    if et.weekday() >= 5 or et.time() < dtime(9, 30) or expiry.is_expired(et.date().isoformat(), et):
         return
     if raw_df is None or raw_df.empty:
         return
@@ -626,6 +627,17 @@ def _load_last_session(sym: str):
         return None
 
 
+def _without_expired(last: dict, now: datetime | None = None) -> dict:
+    """A saved session without its 0DTE once that has expired, taken out of the total too.
+    (12/24/2026's was saved at 15:24 with contracts that expired at 13:00, +697M.)"""
+    if not last.get('odte_date') or not expiry.is_expired(last['odte_date'], now):
+        return last
+    gone = sum((last.get('zero') or {}).get('net_gex') or [])
+    return {**last, 'total_gex': (last.get('total_gex') or 0) - gone, 'has_0dte': False,
+            'zero': {'strikes': [], 'net_gex': [], 'strike_min': None, 'strike_max': None},
+            'levels_0dte': {k: None for k in last.get('levels_0dte') or {}}}
+
+
 def _append_watchlist(sym: str, ts: str, contracts: list):
     """Append all watched contracts for this refresh to gex_watchlist_{sym}_{date}.csv."""
     date  = datetime.now().strftime('%Y-%m-%d')
@@ -749,7 +761,7 @@ def refresh_gex(symbol: str):
         token        = get_access_token()
         strike_count = 150 if symbol in ('$SPX', 'SPX') else 200
         raw_chain    = fetch_option_chain(symbol, token, strike_count=strike_count)
-        chain        = drop_expired(raw_chain)   # after 16:00 ET the day's expiry is gone
+        chain        = drop_expired(raw_chain)   # after the close the day's expiry is gone
         gex_all, gex_0dte, gex_multi, spot, raw_df = parse_gex(chain)
         display_sym  = symbol.replace('$', '').replace('/', '')
         _gex_by_exp[display_sym] = gex_by_expiry(raw_df)
@@ -820,6 +832,8 @@ def refresh_gex(symbol: str):
             'zero':         zero_dict,
             'has_0dte':     not gex_0dte.empty,
             'odte_date':    odte_date,
+            # when today's contracts expire (epoch s): the page's countdown
+            'odte_expires': expiry.expires_at(odte_date or datetime.now(_ET).date().isoformat()).timestamp(),
             'ddoi':         ddoi_dict,
             'updated':      datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
         }
@@ -842,8 +856,8 @@ def refresh_gex(symbol: str):
         _oi_cache.update(new_oi)
         _contract_meta.update(new_meta)
 
-        # ── Subscribe contracts to TOS RTD (always subscribe when registered,
-        #    so quotes are ready the moment the user toggles RTD on) ──────────
+        # ── Subscribe contracts to TOS RTD, the live loop's backup (always when
+        #    registered, so quotes are ready the moment they're needed) ───────
         if tos_rtd.is_available():
             tos_syms = [tos_rtd.contract_to_tos(c) for c in watch
                         if c.get('expiry_date')]
@@ -860,7 +874,8 @@ def refresh_gex(symbol: str):
         if all_oi_zero:
             last = _load_last_session(display_sym)
             if last:
-                data = {**last, 'spot': spot, 'regime': 'CLOSED',
+                data = {**_without_expired(last), 'spot': spot, 'regime': 'CLOSED',
+                        'odte_date': data['odte_date'], 'odte_expires': data['odte_expires'],
                         'last_session': _local_to_et(last.get('updated'))}
             else:
                 data['regime'] = 'CLOSED'
@@ -873,7 +888,7 @@ def refresh_gex(symbol: str):
         # ── Persist snapshots ────────────────────────────────────────────────
         # Skipped after the close: zero-OI refreshes would log GEX as 0, and
         # until then the rows only repeat tomorrow's book (OI changes overnight).
-        after_close = datetime.now(_ET).time() >= dtime(16, 0)
+        after_close = expiry.is_expired(datetime.now(_ET).date().isoformat())
         if not all_oi_zero and not after_close:
             ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
@@ -1078,6 +1093,15 @@ def option_stream_fresh(now: float | None = None) -> bool:
     return (time.time() if now is None else now) - _last_option_quote <= OPTION_STREAM_QUIET_SEC
 
 
+def live_quote_source(now: float | None = None) -> str | None:
+    """Whose option quotes the live GEX runs on: 'schwab' while its stream is fresh (0.3-0.4 s
+    ahead of thinkorswim, measured 2026-12-23), 'tos' when only thinkorswim's are changing,
+    None when neither is live."""
+    if option_stream_fresh(now):
+        return 'schwab'
+    return 'tos' if tos_rtd.is_enabled() and tos_rtd.is_live(now) else None
+
+
 def on_options_quote(quote: dict):
     """
     Called on every LEVELONE_OPTIONS bid/ask tick from the streamer.
@@ -1103,7 +1127,9 @@ def on_options_quote(quote: dict):
                                  bid_size=quote.get('bid_size'), ask_size=quote.get('ask_size'),
                                  last_size=quote.get('last_size'))
     # Δ FLOW: each trade classed against the quote before it, weighted by delta
-    delta_flow.record_tick(sym, bid, ask, quote.get('last'), quote.get('volume'), lambda: _flow_contract(sym))
+    trade = delta_flow.record_tick(sym, bid, ask, quote.get('last'), quote.get('volume'), lambda: _flow_contract(sym))
+    if trade and meta and meta.get('is_0dte'):       # the rolling profile's Bought / Sold
+        rolling_profile.record_trade(meta.get('underlying') or 'SPX', meta['strike'], meta['side'], *trade)
 
 
 def _flow_contract(sym: str):
@@ -1220,7 +1246,7 @@ def live_gex_loop():
             last_push = time.time()
 
 
-_live_log = {'at': 0.0, 'quiet': False}   # live_gex_once's last source log, stream-quiet state
+_live_log = {'at': 0.0, 'source': 'schwab'}   # live_gex_once's last source log, the source it ran on
 
 
 def live_gex_once() -> bool:
@@ -1230,24 +1256,26 @@ def live_gex_once() -> bool:
     recorder (live_0dte) and pushed over SSE as a 'gex' message. The page draws the
     heatmap's newest column from it. True when it pushed.
 
-    Paused while the option stream is quiet (option_stream_fresh): the quotes would be
-    frozen, so nothing is called live and the chain refresh stands in."""
+    Runs on one source at a time (live_quote_source). Paused while neither is live: the
+    quotes would be frozen, so nothing is called live and the chain refresh stands in."""
     import pandas as pd
 
-    use_rtd = tos_rtd.is_enabled() and tos_rtd._connected
-    quiet = not use_rtd and not option_stream_fresh()
-    if quiet != _live_log['quiet']:
-        _live_log['quiet'] = quiet
-        print('[GEX live] option stream quiet: live 0DTE paused, chain refresh only' if quiet
-              else '[GEX live] option stream back: live 0DTE resumed')
-    if quiet:
+    source = live_quote_source()
+    if source != _live_log['source']:
+        print('[GEX live] ' + {
+            None: 'no live option quotes: live 0DTE paused, chain refresh only',
+            'schwab': 'Schwab option stream back: live 0DTE resumed on it',
+            'tos': "Schwab option stream quiet: live 0DTE on thinkorswim's quotes"}[source])
+        _live_log['source'] = source
+    if source is None:
         return False
 
     # Spot: the streamed SPX price (ticks ~1 s) while it's current, else the chain's
     # underlying from the 60 s refresh. With only the chain's, spot was up to 60 s
     # old: IVs were solved from live option quotes against a stale price, and each
     # push dragged the dashboard's spot line and price back (seen 2026-10-09).
-    spot = current_spot()
+    # On thinkorswim's quotes the Schwab stream is down, its price too: thinkorswim's SPX.
+    spot = (tos_rtd.get_spot() if source == 'tos' else 0.0) or current_spot()
     if spot <= 0.0:
         return False
 
@@ -1256,26 +1284,18 @@ def live_gex_once() -> bool:
     oi_snap    = dict(_oi_cache)
     quote_snap = dict(_quote_cache)
 
-    if not meta_snap or not quote_snap:
+    if not meta_snap or (source == 'schwab' and not quote_snap):
         return False
 
     # ── Quotes per (expiry, strike) ──────────────────────────────────
-    rtd_hits = 0
-    schwab_hits = 0
+    n_quoted = 0
     cells = {}       # (expiry, strike) -> {'call': (sym, meta, bid, ask), 'put': ...}
     for sym, meta in meta_snap.items():
-        # Prefer TOS RTD bid/ask (lower latency) over Schwab streamer cache
-        if use_rtd and meta.get('tos_symbol'):
-            bid, ask = tos_rtd.get_quote(meta['tos_symbol'])
-            # Fall back to Schwab cache if RTD hasn't received a quote yet
-            if ask <= 0.0:
-                bid, ask = quote_snap.get(sym, (0.0, 0.0))
-                schwab_hits += 1
-            else:
-                rtd_hits += 1
-        else:
-            bid, ask = quote_snap.get(sym, (0.0, 0.0))
-            schwab_hits += 1
+        # A contract thinkorswim has no quote for gets none (the chain's gamma below), not
+        # Schwab's: that stream is quiet, its quotes are old
+        bid, ask = (tos_rtd.get_quote(meta.get('tos_symbol') or '') if source == 'tos'
+                    else quote_snap.get(sym, (0.0, 0.0)))
+        n_quoted += ask > 0.0
         if not meta.get('expiry_date'):
             continue
         cells.setdefault((meta['expiry_date'], meta['strike']), {})[meta['side']] = (sym, meta, bid, ask)
@@ -1431,8 +1451,8 @@ def live_gex_once() -> bool:
     now = time.time()
     if now - _live_log['at'] >= 60:      # every 2 s was ~13k log lines a day
         _live_log['at'] = now
-        src = f'RTD:{rtd_hits} Schwab:{schwab_hits}' if use_rtd else f'Schwab:{schwab_hits}'
-        print(f'[GEX live] quote sources — {src}  vol solved {n_solved} / Schwab gamma fallback {n_fallback}')
+        src = 'thinkorswim' if source == 'tos' else 'Schwab'
+        print(f'[GEX live] quotes: {src}, {n_quoted} of {len(meta_snap)} contracts  vol solved {n_solved} / Schwab gamma fallback {n_fallback}')
     return True
 
 

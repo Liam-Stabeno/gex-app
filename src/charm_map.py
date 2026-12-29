@@ -25,6 +25,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+import expiry
+
 ET = ZoneInfo('America/New_York')
 R = 0.05                 # as the live loop (background._RISK_FREE)
 SPAN_PTS = 40            # the map covers spot ± this
@@ -190,7 +192,7 @@ def watchlist_contracts(rows, spot: float, ts: datetime, zero_dte_only: bool = T
         cells.setdefault((exp, float(r['strike'])), {})[r['side']] = (float(r['delta']), float(r['oi'] or 0))
     out = []
     for (exp, k), sides in cells.items():
-        secs = (datetime.combine(exp, dtime(16, 0), ET) - ts).total_seconds()
+        secs = (expiry.expires_at(exp.isoformat()) - ts).total_seconds()
         if secs <= 0:
             continue
         T = max(secs, 300.0) / (HOURS_PER_YEAR * 3600)
