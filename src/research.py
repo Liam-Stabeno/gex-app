@@ -47,6 +47,7 @@ TOOLS = [
     ('tick_flow_test', VENV),
     ('tick_flow_size', VENV),
     ('flow_lead_test', VENV),
+    ('flow_burst_test', VENV),
     ('charm_map_test', VENV),
     ('charm_signal_test', VENV),
     ('level_move_test', VENV),
@@ -70,7 +71,7 @@ TOOLS = [
 
 # Each of these ends with a RESULT line: tests run, how many pass by chance, what passed.
 # Their numbers drift every week; a pass appearing or going is what's worth reading.
-TESTS = ('flow_alert_test', 'tick_flow_test', 'flow_lead_test', 'charm_signal_test', 'level_move_test', 'signed_gex_test', 'level_growth_test',
+TESTS = ('flow_alert_test', 'tick_flow_test', 'flow_lead_test', 'flow_burst_test', 'charm_signal_test', 'level_move_test', 'signed_gex_test', 'level_growth_test',
          'day_type_test', 'daily_bias_test', 'intraday_pattern_test', 'cross_asset_test', 'gamma_path_test', 'size_stack_test', 'es_micro_test',
          'option_surface_test', 'all_signals_model',
          'move_model_test', 'turning_point_test', 'odte_edge_test')
@@ -86,6 +87,7 @@ HEADLINES = {
     'tick_flow_size': (r'^n \d+', r'customers (bought|sold) gamma'),
     'flow_lead_test': (r'^\d+ days ', r'^\s+(flow|steady)\s+ES ', r'^HEAVY', r'heavy minutes', r'^THE MOVES', r'^\s+\d+ min before', r'^\s+during it',
                        r'^\s+ran on', r'net flow during'),
+    'flow_burst_test': (r'^\d+ days ', r'^SPX had already', r'^\s+(all|calm), 15 min', r'^placebo', r'^FDR'),
     'charm_map_test': (r'^\s+(Jun-Sep|Oct on)\s', r'0DTE pull within'),
     'charm_signal_test': (r'checkpoints, \d+ days', r'^flow BUY at'),
     'level_move_test': (r'real approaches', r'every fake level'),

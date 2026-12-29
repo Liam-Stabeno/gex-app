@@ -180,7 +180,7 @@
                               font: 11px 'Courier New', monospace; color: #fff; padding: 2px 6px; border-radius: 3px; }
         /* ?panel=price | gex | rolling | ddoi: one panel filling the window (desktop/gexdash.py) */
         body.panel-mode { padding: 6px; height: 100vh; display: flex; flex-direction: column; gap: 4px; overflow: hidden; }
-        body.panel-mode > *:not(.unit-bar):not(#modal-overlay):not(:where(#login-warning)) { display: none !important; }
+        body.panel-mode > *:not(.unit-bar):not(#modal-overlay):not(:where(#login-warning, #burst-note)) { display: none !important; }
         /* (.grid: outranks the rule above, whose :not(#modal-overlay) counts as an id;
             :where keeps #login-warning from counting as a second one and hiding the panels) */
         body.panel-mode.panel-price > #price-grid.grid, body.panel-mode.panel-gex > #gex-grid.grid,
@@ -403,6 +403,12 @@
         }
 
         /* ── Flow feed ── */
+        #burst-note {
+            position: fixed; top: 14px; right: 14px; z-index: 9999; max-width: 380px; cursor: pointer;
+            background: #161622; color: #ddd; border: 2px solid; border-radius: 6px; padding: 10px 14px; font-size: 13px;
+        }
+        #burst-note b { color: #fff; }
+        .burst-small { color: #8a8a9c; font-size: 10px; margin-top: 4px; }
         #flow-feed {
             display: flex;
             flex-direction: column;
@@ -2040,6 +2046,8 @@
             const flows = await fetch('/api/flow_alerts' + replayQ('?')).then(r => r.ok ? r.json() : []).catch(() => []);
             _flowMarkers.length = 0;
             flows.forEach(a => _flowMarkers.push(a));
+            _flowBursts = [];
+            loadFlowBursts();
             await fetchPrice('SPX');
             await Promise.all([fetchLevelHistory(), fetchHeatmap(), fetchGammaLevels(), fetchEsVolume()]);
             applyFlowMarkers();
@@ -4246,6 +4254,31 @@
         // Bearish (PUT BUY, CALL SELL) → red chevron above bar
 
         const _flowMarkers = [];   // raw alert dicts — rendered via applySessionMarkers
+        let _flowBursts = [];      // flagged bursts of 0DTE flow (src/flow_burst.py), today's or the replayed day's
+
+        async function loadFlowBursts() {
+            const day = _replayDate;
+            const list = await fetch('/api/flow_bursts' + replayQ('?')).then(r => r.ok ? r.json() : []).catch(() => []);
+            if (day === _replayDate) { _flowBursts = list; applyFlowMarkers(); }
+        }
+
+        // a new one: its arrow on the chart and a note on the page (Windows shows its own)
+        function addFlowBurst(f) {
+            if (_replayDate) return;
+            _flowBursts.push(f);
+            applyFlowMarkers();
+            document.getElementById('burst-note')?.remove();
+            const el = document.createElement('div');
+            el.id = 'burst-note';
+            el.style.borderColor = f.dir > 0 ? '#00e676' : '#ff5252';
+            const b = document.createElement('b'), line = document.createElement('div'), small = document.createElement('div');
+            b.textContent = f.title; line.textContent = f.line;
+            small.className = 'burst-small'; small.textContent = 'experimental · click to close';
+            el.append(b, line, small);
+            el.addEventListener('click', () => el.remove());
+            document.body.appendChild(el);
+            setTimeout(() => el.remove(), 60000);
+        }
 
         function addFlowMarker(a) {
             if (_replayDate) return;          // keep the replayed day's markers
@@ -4284,6 +4317,7 @@
                     addFlowAlert(msg);
                     addFlowMarker(msg);
                 }
+                if (msg.type === 'flow_burst') addFlowBurst(msg);
                 if (msg.type === 'delta_flow') {
                     handleDeltaFlowSSE(msg);
                 }
@@ -4552,19 +4586,27 @@
 
         function _buildFlowMarkerData(candles) {
             if (!candles.length) return [];
-            return _flowSignals(_flowMarkers).map(f => {
-                const t = f.time || Math.floor(Date.now() / 1000);
+            const nearestTo = t => {
                 let nearest = candles[0].time;
                 for (const c of candles) if (Math.abs(c.time - t) < Math.abs(nearest - t)) nearest = c.time;
+                return nearest;
+            };
+            // flagged bursts, in gold: what was bought or sold and how many times today's normal
+            const bursts = _flowBursts.map(f => ({
+                time: nearestTo(f.time - 60), color: '#ffd54a', shape: f.dir > 0 ? 'arrowUp' : 'arrowDown',
+                position: f.dir > 0 ? 'belowBar' : 'aboveBar', size: 2, text: f.one ? `ONE TRADE ${f.mult.toFixed(1)}x` : `${f.what.split(',')[0].toUpperCase()} ${f.mult.toFixed(1)}x`,
+            }));
+            return _flowSignals(_flowMarkers).map(f => {
+                const t = f.time || Math.floor(Date.now() / 1000);
                 const up = f.dir > 0;
                 return {
-                    time:     nearest,
+                    time:     nearestTo(t),
                     color:    up ? (f.sure ? '#00ff88' : '#2f8a5e') : (f.sure ? '#ff4444' : '#8f3a3a'),
                     shape:    up ? 'arrowUp' : 'arrowDown',
                     position: up ? 'belowBar' : 'aboveBar',
                     text:     f.text,
                 };
-            });
+            }).concat(bursts).sort((a, b) => a.time - b.time);
         }
 
         // ── 0DTE countdown & session phase clock ─────────────────────────────
@@ -4742,6 +4784,7 @@
                 // Store alerts for marker rendering — applyFlowMarkers() is called
                 // automatically by renderPriceChart when SPX candles load
                 for (const a of alerts) _flowMarkers.push(a);
+                loadFlowBursts();
                 // Wait for SPX chart to be ready then apply markers
                 const waitAndApply = setInterval(() => {
                     if (priceCharts['SPX']?.markersPrimitive) {
@@ -4925,7 +4968,7 @@
   let rpSpot   = null;
   let rpLast   = null;          // last API response, for re-render on slider / mode / reset
   let rpView   = null;          // [lo, hi] after a zoom or pan, shared by every chart; null = follow spot
-  let rpFlow   = null;          // Total: { call, put, gex, price } for today, fetched while a chart shows it
+  let rpFlow   = null;          // Total: { call, put, gex, price, flags } for today, fetched while a chart shows it
   let rpModal  = null;          // { col, chart } for the full-screen copy, while open
   const rpCharts = [];          // column -> Chart
 
@@ -5160,6 +5203,16 @@
       const st = RP_TOTAL_STYLE[chart._rpKind], y = chart.scales.y, c = chart.ctx;
       if (!st || !chart.data.labels.length) return;
       const { left, right } = chart.chartArea, zero = y.getPixelForValue(0);
+      // flagged bursts (src/flow_burst.py): an arrow on the bar they came in
+      const bars = chart.data.datasets[0]._bars || [], points = chart.getDatasetMeta(0).data;
+      c.save();
+      c.fillStyle = '#ffd54a'; c.font = "bold 13px 'Courier New', monospace"; c.textAlign = 'center';
+      bars.forEach((b, i) => (b.flags || []).forEach(f => {
+        const up = f.dir > 0, edge = y.getPixelForValue(up ? Math.max(b.v, 0) : Math.min(b.v, 0));
+        c.textBaseline = up ? 'bottom' : 'top';
+        c.fillText(up ? '▲' : '▼', points[i].x, up ? Math.max(edge - 2, y.top + 14) : Math.min(edge + 2, y.bottom - 14));
+      }));
+      c.restore();
       c.save();
       c.strokeStyle = '#6a6a80'; c.lineWidth = 1;
       c.beginPath(); c.moveTo(left, zero); c.lineTo(right, zero); c.stroke();
@@ -5208,6 +5261,8 @@
               return { borderColor: c, backgroundColor: c };
             },
             title: items => items[0].dataset._bars[items[0].dataIndex].title,
+            afterBody: items => (items[0].dataset._bars[items[0].dataIndex].flags || []).map(f =>
+              `${f.dir > 0 ? '▲' : '▼'} flag ${clockAt(f.time)}: ${f.what}, ${f.mult.toFixed(1)}x normal, ${f.calm ? 'price still calm' : `SPX already ${fmtSigned(f.moved)} pts`}${f.one ? ` · mostly one trade: ${f.one}` : ''}`),
             label: item => {
               if (item.dataset.yAxisID === 'yPx') return `SPX ${item.raw.toFixed(2)}`;
               const b = item.dataset._bars[item.dataIndex], st = RP_TOTAL_STYLE[item.chart._rpKind];
@@ -5237,7 +5292,8 @@
     const first = Math.min(...parts.map(([, a]) => a.length ? a[0].time : Infinity));
     if (!isFinite(first)) return null;
     const unit = kind === 'gex' && typeof gexUnitMult === 'function' ? gexUnitMult(rpSpot) : 1;
-    const t0 = first - (etMinutes(first) - 570) * 60, end = Math.max(...parts.map(([, a]) => a.length ? a[a.length - 1].time : 0));
+    const t0 = first - (etMinutes(first) - 570) * 60, close = t0 + 389 * 60;      // 0DTE expires at 16:00: a print after it is no bar
+    const end = Math.min(close, Math.max(...parts.map(([, a]) => a.length ? a[a.length - 1].time : 0)));
     const session = w === 'session', size = session ? 60 : Number(w);
     const n = Math.floor((end - t0) / size) + 1;
     const bars = Array.from({ length: n }, (_, i) => ({ t: t0 + i * size, v: 0, c: 0, p: 0, px: null }));
@@ -5247,13 +5303,15 @@
       pts.forEach(({ time, value }) => {
         const add = (value - prev) * unit, b = bars[Math.floor((time - t0) / size)];
         prev = value;
-        if (!b) return;
+        if (!b || time > close) return;
         if (key !== 'v') b[key] += add;
         b.v += add; today += add;
         if (time > end - size) last += add;
       });
     });
     (rpFlow.price || []).forEach(c => { const b = c.time >= t0 && bars[Math.floor((c.time - t0) / size)]; if (b) b.px = c.close; });
+    // a flag's time is the end of its last minute
+    if (kind === 'dir') (rpFlow.flags || []).forEach(f => { const b = bars[Math.floor((f.time - 60 - t0) / size)]; if (b) (b.flags ||= []).push(f); });
     if (session) bars.forEach((b, i) => { if (i) ['v', 'c', 'p'].forEach(k => { b[k] += bars[i - 1][k]; }); });
     bars.forEach(b => {
       b.title = session ? `${clockAt(b.t)} · since the open` : `${clockAt(b.t)} – ${clockAt(b.t + size)}`;
@@ -5265,6 +5323,7 @@
   function applyTotal(chart, s, kind, session) {
     const st = RP_TOTAL_STYLE[kind], [flow, px] = chart.data.datasets, bars = s ? s.bars : [];
     chart._rpKind = kind;
+    ['x', 'y', 'yPx'].forEach(k => { chart.options.scales[k].display = bars.length > 0; });   // no made-up scale when empty
     chart.data.labels = bars.map(b => clockAt(b.t));
     flow.data = bars.map(b => b.v);
     px.data   = bars.map(b => b.px);
@@ -5379,7 +5438,7 @@
     if (RP_SOLO) {                           // the strike range and zoom mean nothing over time
       document.getElementById('rp-range-box').style.display = total ? 'none' : '';
       document.getElementById('rp-hint').textContent = !total ? RP_SOLO_HINT
-        : w === 'session' ? 'every strike added up · running total since the open' : `every strike added up · one bar = ${windowLabel(w)} · faint bar = still filling`;
+        : w === 'session' ? 'every strike added up · running total since the open' : `every strike added up · one bar = ${windowLabel(w)} · faint bar = still filling · gold arrow = burst flagged`;
     }
     document.getElementById(`rp-win-${i}`).title = total ? 'Bar size (Session: the running total)' : 'Time frame';
     if (total) return renderTotal(i);
@@ -5464,10 +5523,10 @@
   // Total's data, only while a chart shows it
   async function fetchFlow() {
     try {
-      const [flow, price] = await Promise.all([`/api/delta_flow/0dte`, `/api/price/${RP_SYMBOL}`]
+      const [flow, price, flags] = await Promise.all([`/api/delta_flow/0dte`, `/api/price/${RP_SYMBOL}`, `/api/flow_bursts`]
         .map(u => fetch(u).then(r => (r.ok ? r.json() : null))));
       if (!flow) return;
-      rpFlow = { ...flow, price: price || (rpFlow && rpFlow.price) || [] };
+      rpFlow = { ...flow, price: price || (rpFlow && rpFlow.price) || [], flags: flags || [] };
       rpCols.forEach((c, i) => { if (c.m === 'total') renderColumn(i); });
     } catch (e) { console.warn('[rolling profile] flow', e); }
   }

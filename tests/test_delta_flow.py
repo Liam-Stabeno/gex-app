@@ -18,6 +18,7 @@ def fresh(monkeypatch, tmp_path):
     monkeypatch.setattr(D, "_state", {"day": None, "cum": dict.fromkeys(D.SERIES, 0.0),
                                       "points": {k: [] for k in D.SERIES}})
     monkeypatch.setattr(D, "_last", {})
+    monkeypatch.setattr(D, "_big", {})
     monkeypatch.setattr(D, "_saved_at", 0.0)
     monkeypatch.setattr(D, "_pushed_at", 0.0)
     monkeypatch.setattr(D, "_sse_push", None)
@@ -101,6 +102,21 @@ def test_gex_flow_is_the_dealers_side():
     assert D.get_series_0dte(now)["gex"] == [{"time": minute, "value": pytest.approx(-15 * unit)},
                                              {"time": minute + 60, "value": pytest.approx(5 * unit)}]
     assert D.get_series_0dte(datetime.fromtimestamp(T0 + 86400, ET)) == {"call": [], "put": [], "gex": []}
+
+
+def test_biggest_trade_is_kept_through_a_restart(fresh):
+    put = "SPXW  261021P07450000"
+    tick("C", 1.0, 1.2, 1.1, 100, T0)
+    tick("C", 1.0, 1.2, 1.2, 110, T0 + 1)
+    tick(put, 62.3, 63.4, 63.0, 0, T0 + 2, side="put", dl=-0.98)
+    tick(put, 62.3, 63.4, 61.8, 5250, T0 + 3, side="put", dl=-0.98)
+    minute = int(T0 // 60) * 60
+    want = [pytest.approx(5250 * 0.98 * 100 * 7700), 5250, put]
+    assert D.biggest(minute, minute + 60) == want and D.biggest(minute + 60, minute + 120) is None
+    tick("C", 1.0, 1.2, 1.2, 111, T0 + 61)                                 # the next minute saves the file
+    D._big.clear()
+    D.load_today(datetime.fromtimestamp(T0 + 120, ET))
+    assert D.biggest(minute, minute + 60) == want
 
 
 def test_a_file_from_before_gex_flow_loads(fresh):

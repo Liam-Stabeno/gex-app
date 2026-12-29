@@ -123,7 +123,7 @@
   let rpSpot   = null;
   let rpLast   = null;          // last API response, for re-render on slider / mode / reset
   let rpView   = null;          // [lo, hi] after a zoom or pan, shared by every chart; null = follow spot
-  let rpFlow   = null;          // Total: { call, put, gex, price } for today, fetched while a chart shows it
+  let rpFlow   = null;          // Total: { call, put, gex, price, flags } for today, fetched while a chart shows it
   let rpModal  = null;          // { col, chart } for the full-screen copy, while open
   const rpCharts = [];          // column -> Chart
 
@@ -358,6 +358,16 @@
       const st = RP_TOTAL_STYLE[chart._rpKind], y = chart.scales.y, c = chart.ctx;
       if (!st || !chart.data.labels.length) return;
       const { left, right } = chart.chartArea, zero = y.getPixelForValue(0);
+      // flagged bursts (src/flow_burst.py): an arrow on the bar they came in
+      const bars = chart.data.datasets[0]._bars || [], points = chart.getDatasetMeta(0).data;
+      c.save();
+      c.fillStyle = '#ffd54a'; c.font = "bold 13px 'Courier New', monospace"; c.textAlign = 'center';
+      bars.forEach((b, i) => (b.flags || []).forEach(f => {
+        const up = f.dir > 0, edge = y.getPixelForValue(up ? Math.max(b.v, 0) : Math.min(b.v, 0));
+        c.textBaseline = up ? 'bottom' : 'top';
+        c.fillText(up ? '▲' : '▼', points[i].x, up ? Math.max(edge - 2, y.top + 14) : Math.min(edge + 2, y.bottom - 14));
+      }));
+      c.restore();
       c.save();
       c.strokeStyle = '#6a6a80'; c.lineWidth = 1;
       c.beginPath(); c.moveTo(left, zero); c.lineTo(right, zero); c.stroke();
@@ -406,6 +416,8 @@
               return { borderColor: c, backgroundColor: c };
             },
             title: items => items[0].dataset._bars[items[0].dataIndex].title,
+            afterBody: items => (items[0].dataset._bars[items[0].dataIndex].flags || []).map(f =>
+              `${f.dir > 0 ? '▲' : '▼'} flag ${clockAt(f.time)}: ${f.what}, ${f.mult.toFixed(1)}x normal, ${f.calm ? 'price still calm' : `SPX already ${fmtSigned(f.moved)} pts`}${f.one ? ` · mostly one trade: ${f.one}` : ''}`),
             label: item => {
               if (item.dataset.yAxisID === 'yPx') return `SPX ${item.raw.toFixed(2)}`;
               const b = item.dataset._bars[item.dataIndex], st = RP_TOTAL_STYLE[item.chart._rpKind];
@@ -435,7 +447,8 @@
     const first = Math.min(...parts.map(([, a]) => a.length ? a[0].time : Infinity));
     if (!isFinite(first)) return null;
     const unit = kind === 'gex' && typeof gexUnitMult === 'function' ? gexUnitMult(rpSpot) : 1;
-    const t0 = first - (etMinutes(first) - 570) * 60, end = Math.max(...parts.map(([, a]) => a.length ? a[a.length - 1].time : 0));
+    const t0 = first - (etMinutes(first) - 570) * 60, close = t0 + 389 * 60;      // 0DTE expires at 16:00: a print after it is no bar
+    const end = Math.min(close, Math.max(...parts.map(([, a]) => a.length ? a[a.length - 1].time : 0)));
     const session = w === 'session', size = session ? 60 : Number(w);
     const n = Math.floor((end - t0) / size) + 1;
     const bars = Array.from({ length: n }, (_, i) => ({ t: t0 + i * size, v: 0, c: 0, p: 0, px: null }));
@@ -445,13 +458,15 @@
       pts.forEach(({ time, value }) => {
         const add = (value - prev) * unit, b = bars[Math.floor((time - t0) / size)];
         prev = value;
-        if (!b) return;
+        if (!b || time > close) return;
         if (key !== 'v') b[key] += add;
         b.v += add; today += add;
         if (time > end - size) last += add;
       });
     });
     (rpFlow.price || []).forEach(c => { const b = c.time >= t0 && bars[Math.floor((c.time - t0) / size)]; if (b) b.px = c.close; });
+    // a flag's time is the end of its last minute
+    if (kind === 'dir') (rpFlow.flags || []).forEach(f => { const b = bars[Math.floor((f.time - 60 - t0) / size)]; if (b) (b.flags ||= []).push(f); });
     if (session) bars.forEach((b, i) => { if (i) ['v', 'c', 'p'].forEach(k => { b[k] += bars[i - 1][k]; }); });
     bars.forEach(b => {
       b.title = session ? `${clockAt(b.t)} · since the open` : `${clockAt(b.t)} – ${clockAt(b.t + size)}`;
@@ -463,6 +478,7 @@
   function applyTotal(chart, s, kind, session) {
     const st = RP_TOTAL_STYLE[kind], [flow, px] = chart.data.datasets, bars = s ? s.bars : [];
     chart._rpKind = kind;
+    ['x', 'y', 'yPx'].forEach(k => { chart.options.scales[k].display = bars.length > 0; });   // no made-up scale when empty
     chart.data.labels = bars.map(b => clockAt(b.t));
     flow.data = bars.map(b => b.v);
     px.data   = bars.map(b => b.px);
@@ -577,7 +593,7 @@
     if (RP_SOLO) {                           // the strike range and zoom mean nothing over time
       document.getElementById('rp-range-box').style.display = total ? 'none' : '';
       document.getElementById('rp-hint').textContent = !total ? RP_SOLO_HINT
-        : w === 'session' ? 'every strike added up · running total since the open' : `every strike added up · one bar = ${windowLabel(w)} · faint bar = still filling`;
+        : w === 'session' ? 'every strike added up · running total since the open' : `every strike added up · one bar = ${windowLabel(w)} · faint bar = still filling · gold arrow = burst flagged`;
     }
     document.getElementById(`rp-win-${i}`).title = total ? 'Bar size (Session: the running total)' : 'Time frame';
     if (total) return renderTotal(i);
@@ -662,10 +678,10 @@
   // Total's data, only while a chart shows it
   async function fetchFlow() {
     try {
-      const [flow, price] = await Promise.all([`/api/delta_flow/0dte`, `/api/price/${RP_SYMBOL}`]
+      const [flow, price, flags] = await Promise.all([`/api/delta_flow/0dte`, `/api/price/${RP_SYMBOL}`, `/api/flow_bursts`]
         .map(u => fetch(u).then(r => (r.ok ? r.json() : null))));
       if (!flow) return;
-      rpFlow = { ...flow, price: price || (rpFlow && rpFlow.price) || [] };
+      rpFlow = { ...flow, price: price || (rpFlow && rpFlow.price) || [], flags: flags || [] };
       rpCols.forEach((c, i) => { if (c.m === 'total') renderColumn(i); });
     } catch (e) { console.warn('[rolling profile] flow', e); }
   }

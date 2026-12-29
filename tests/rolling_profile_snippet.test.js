@@ -43,11 +43,13 @@ var noSides = false;
 // Total: the day's running totals, 9:30 = 14:30 UTC. 9:30 calls +100M puts -20M, 9:34 calls -40M, 9:36 puts +60M
 const OPEN = Date.UTC(2026, 11, 29, 14, 30) / 1000, at0 = (m, v) => ({ time: OPEN + 60 * m, value: v });
 let flow = { call: [at0(0, 100e6), at0(4, 60e6)], put: [at0(0, -20e6), at0(6, 40e6)], gex: [at0(0, 5e6), at0(5, 2e6)] };
+const flags = [{ time: OPEN + 300, dir: 1, what: 'calls bought', mult: 3.14, calm: true, moved: 0.2 }];
 const prices = [{ time: OPEN - 86400, close: 1 }, { time: OPEN, close: 7000 }, { time: OPEN + 240, close: 7004 }, { time: OPEN + 360, close: 7010 }];
 global.fetch = async url => {
   responses.push(url);
   if (url === '/api/delta_flow/0dte') return { ok: true, json: async () => flow };
   if (url === '/api/price/SPX') return { ok: true, json: async () => prices };
+  if (url === '/api/flow_bursts') return { ok: true, json: async () => flags };
   const keys = url.split('windows=')[1].split(',').filter(k => !only || only.includes(k));
   const windows = {};
   for (const k of keys) windows[k] = empty ? { symbol: 'SPX', spot: null, strikes: [], call: [], put: [], gamma: [] } : windowData(k);
@@ -286,6 +288,8 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   const say = total.options.plugins.tooltip.callbacks;
   assert.strictEqual(say.label({ chart: total, dataset: fl, dataIndex: 0, raw: 40e6 }), 'Bullish +40M (calls +60M, puts -20M)');
   assert.strictEqual(say.title([{ dataset: fl, dataIndex: 0 }]), '09:30 – 09:35');
+  assert.deepStrictEqual(say.afterBody([{ dataset: fl, dataIndex: 0 }]), ['▲ flag 09:35: calls bought, 3.1x normal, price still calm'], 'on the bar its last minute was in');
+  assert.deepStrictEqual(say.afterBody([{ dataset: fl, dataIndex: 1 }]), []);
   // GEX: gamma sold to dealers up, bought from them down; in the page's unit
   el('rp-kind-3-gex').listeners.click();
   assert.deepStrictEqual(fl.data, [5e6, -3e6]);
@@ -307,6 +311,12 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   await poll(); await tick();
   assert.strictEqual(fl.type, 'bar');
   assert.strictEqual(fl.data.length, 78); assert.strictEqual(fl.data.at(-1), -60e6);
+  // a print after 16:00 (0DTE has expired) adds no bar and pushes none off
+  flow = { ...flow, put: [...flow.put, at0(392, 0)] };
+  el('rp-win-3').listeners.change({ target: { value: '300' } });
+  await poll(); await tick();
+  assert.strictEqual(fl.data.length, 78); assert.strictEqual(total.data.labels[0], '09:30');
+  el('rp-win-3').listeners.change({ target: { value: '60' } });
   // zooming the strikes leaves it alone, and so does a strikes chart's full-screen copy
   gesture(row[1], 7770, 7810);
   row[1].options.plugins.zoom.pan.onPan({ chart: row[1] });
@@ -323,6 +333,10 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   await poll(); await tick();
   el('rp-kind-3-gex').listeners.click();
   assert.strictEqual(el('rp-empty-3').textContent, 'No GEX flow recorded yet today');
+  assert.strictEqual(total.options.scales.y.display, false, 'and no axis numbers behind it');
+  el('rp-kind-3-dir').listeners.click();
+  assert.strictEqual(total.options.scales.y.display, true);
+  el('rp-kind-3-gex').listeners.click();
   assert.deepStrictEqual(JSON.parse(localStorage.getItem('rpCols'))[3], { w: '60', m: 'total', k: 'gex' }, 'remembered');
   // back to strikes: a new strikes chart, and the flow is no longer fetched
   el('rp-mode-3-vol').listeners.click();

@@ -18,6 +18,7 @@ from flask import g, request, jsonify, render_template, Response, stream_with_co
 
 import delta_flow
 import flow_alerts
+import flow_burst
 import sse
 import tos_rtd
 
@@ -436,6 +437,15 @@ def register(app):
             return jsonify([])
         with open(path) as f:
             return jsonify(_json.load(f))
+
+    @app.route('/api/flow_bursts')
+    def api_flow_bursts():
+        """The day's flagged bursts of 0DTE flow (flow_burst.py), today's by default."""
+        try:
+            day = _req_day()
+        except ValueError:
+            return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
+        return jsonify(flow_burst.get(day.isoformat() if day else None))
 
     @app.route('/api/delta_flow')
     def api_delta_flow():

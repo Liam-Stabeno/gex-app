@@ -32,7 +32,9 @@ import charm_map
 import research
 import delta_flow
 import flow_alerts
+import flow_burst
 import market_recorder
+import notify
 import rolling_profile
 import sse
 import expiry
@@ -708,6 +710,7 @@ def init(cache, candle_cache, cache_lock, csv_lock,
     market_recorder.configure(meta_fn=_contract_meta_tuple, greeks_fn=_contract_greeks,
                               oi_fn=_oi_cache.get, spot_fn=current_spot)
     rolling_profile.set_gamma_provider(zero_dte_gamma)
+    flow_burst.configure(push=sse.push, notify=notify.windows, closes=spx_closes)
 
 
 # ── GEX ──────────────────────────────────────────────────────────────────────
@@ -1172,6 +1175,12 @@ def current_spot() -> float:
         if bars and time.time() * 1000 - bars[-1]['datetime'] < 120_000:
             spot = float(bars[-1].get('close') or 0.0) or spot
     return spot
+
+
+def spx_closes() -> dict:
+    """{minute (epoch s): SPX's close} from the candles in memory, the running one included."""
+    with _cache_lock:
+        return {c['datetime'] // 1000: c['close'] for c in _candle_cache.get('$SPX', [])}
 
 
 def zero_dte_gamma() -> dict:

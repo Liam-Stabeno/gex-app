@@ -49,6 +49,7 @@ EPS         = 1e-6
 
 _lock  = threading.Lock()
 _state = {'day': None, 'cum': dict.fromkeys(SERIES, 0.0), 'points': {k: [] for k in SERIES}}
+_big   = {}            # minute -> [delta $, contracts, symbol] of today's biggest 0DTE trade in it
 _last  = {}            # symbol -> (bid, ask, last, volume): the tick before
 _saved_at  = 0.0
 _pushed_at = 0.0
@@ -98,6 +99,7 @@ def _roll(day: str):
     _state['day'] = day
     _state['cum'] = dict.fromkeys(SERIES, 0.0)
     _state['points'] = {k: [] for k in SERIES}
+    _big.clear()
 
 
 def record_tick(symbol: str, bid, ask, last, volume, contract, ts: float | None = None,
@@ -137,6 +139,8 @@ def record_tick(symbol: str, bid, ask, last, volume, contract, ts: float | None 
         if _state['day'] != day:
             _roll(day)
         new_minute = False
+        if is_0dte and abs(notional) > abs(_big.get(minute, (0,))[0]):
+            _big[minute] = [notional, contracts, symbol]
         for key, add in adds.items():
             _state['cum'][key] += add
             pts = _state['points'][key]
@@ -166,7 +170,8 @@ def _save(data_dir: str | None = None):
     path = _path(_state['day'], data_dir)
     try:
         with open(path + '.tmp', 'w') as f:
-            json.dump({'day': _state['day'], 'cum': _state['cum'], 'points': _state['points']}, f)
+            json.dump({'day': _state['day'], 'cum': _state['cum'], 'points': _state['points'],
+                       'big': _big}, f)
         os.replace(path + '.tmp', path)
     except Exception as e:
         print(f'[ERROR] delta_flow save: {e}')
@@ -186,11 +191,18 @@ def load_today(now: datetime | None = None, data_dir: str | None = None):
             _roll(day)
             _state['cum'].update({k: float(v) for k, v in saved.get('cum', {}).items() if k in SERIES})
             _state['points'].update({k: v for k, v in saved.get('points', {}).items() if k in SERIES})
+            _big.update({int(m): b for m, b in saved.get('big', {}).items()})
         c = _state['cum']
         print(f'[delta_flow] Restored: call={c["call"] / 1e6:+.1f}M put={c["put"] / 1e6:+.1f}M | '
               f'0dte call={c["0dte_call"] / 1e6:+.1f}M put={c["0dte_put"] / 1e6:+.1f}M')
     except Exception as e:
         print(f'[ERROR] delta_flow load: {e}')
+
+
+def biggest(start: int, end: int) -> list | None:
+    """[delta $, contracts, symbol] of the biggest 0DTE trade in today's minutes [start, end)"""
+    with _lock:
+        return max((b for m, b in _big.items() if start <= m < end), key=lambda b: abs(b[0]), default=None)
 
 
 def _series(prefix: str, now: datetime | None = None) -> dict:
