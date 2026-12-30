@@ -9,6 +9,8 @@ low and close of different days line up.
                                        1 hour and 4 hours
     latest_areas(symbol)               the newest saved list: data/lineup_areas_<date>.json, or
                                        _<width>pt.json from tools/lineup_areas.py
+    today_in_areas(list, minutes, today)   what today adds to each area so far
+    areas_due(now), start_areas(day)   a new list after every close (background.daily_jobs_loop)
 
 The lists are kept, one dated file each, and never rewritten: the page shows the newest one and
 its date. Each area holds the days and prices behind it. They are a map of where past days
@@ -19,12 +21,21 @@ import glob
 import json
 import os
 import re
-from datetime import datetime, date, timedelta
+import subprocess
+import sys
+from datetime import datetime, date, time as dtime, timedelta
 
+import numpy as np
+
+import key_dates
 import price_history as ph
 import saty
 
 STEP = 15           # minutes: the page's shortest candle, and what its longer ones are made of
+FIRST_WIDTH = 8     # points: the areas of the first list, which doesn't say
+AFTER = dtime(16, 20)   # ET: the daily jobs have put the day's SPX minutes right by then
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_lists = {}         # path -> (its modified time, the list)
 _cache = {}         # (symbol, which) -> (what the files looked like, sessions before today)
 
 
@@ -125,16 +136,73 @@ def intraday(symbol: str, minutes: list, today: date) -> list:
     return _cache[key][1] + ([now] if now else [])
 
 
-def latest_areas(symbol: str, data_dir: str | None = None) -> dict | None:
-    """The newest saved list of areas for the symbol, None when there is none."""
+def latest_areas(symbol: str, data_dir: str | None = None, wider_than: float = 0) -> dict | None:
+    """The newest saved list of areas for the symbol, None when there is none; wider_than: only
+    lists whose areas are taller than that many points."""
     for p in sorted(glob.glob(os.path.join(data_dir or ph.DATA_DIR, 'lineup_areas_*.json')), reverse=True):
         if not re.fullmatch(r'lineup_areas_\d{4}-\d{2}-\d{2}(_[\w.]+pt)?\.json', os.path.basename(p)):
             continue
-        try:
-            with open(p, encoding='utf-8') as f:
-                a = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if a.get('symbol') == symbol and a.get('areas'):
+        a = _read_list(p)
+        if a and a.get('symbol') == symbol and a.get('areas') and a.get('width', FIRST_WIDTH) > wider_than:
             return a
     return None
+
+
+def _read_list(path: str) -> dict | None:
+    """A saved list, read once: the page asks every second."""
+    try:
+        stamp = os.stat(path).st_mtime_ns
+        if _lists.get(path, (None,))[0] != stamp:
+            with open(path, encoding='utf-8') as f:
+                _lists[path] = (stamp, json.load(f))
+        return _lists[path][1]
+    except (OSError, ValueError):
+        return None
+
+
+def in_session(now: datetime) -> bool:
+    d = now.date()
+    return key_dates.session_on_or_after(d) == d and saty.OPEN <= now.time() < saty._close(d)
+
+
+def today_in_areas(found: dict | None, minutes: list, today: date) -> dict | None:
+    """What today adds to each area of a list from before today: the hours price has spent in
+    it so far (a bar's minute spread over its range, as in tools/lineup_areas.py) and where the
+    open, and the high and low so far, landed. The close joins with the next list."""
+    if not found or found['asof'] >= today.isoformat():
+        return None
+    s = saty._session(today, _today_rows(minutes, today))
+    if not s:
+        return None
+    lo, hi = np.array([(c['low'], c['high']) for c in s], float).T
+    hi = np.maximum(hi, lo + 0.01)
+    bottom, top = np.array([(a['low'], a['high']) for a in found['areas']], float).T
+    inside = np.clip(np.minimum(hi, top[:, None]) - np.maximum(lo, bottom[:, None]), 0, None) / (hi - lo)
+    day = {'open': s[0]['open'], 'high': max(c['high'] for c in s), 'low': min(c['low'] for c in s)}
+    return {'day': today.isoformat(), 'hours': [round(float(h), 3) for h in inside.sum(axis=1) / 60],
+            'landed': [[i, k, round(v, 2)] for i, a in enumerate(found['areas']) for k, v in day.items()
+                       if a['low'] <= v <= a['high']]}
+
+
+# ── A new list after every close ─────────────────────────────────────────────────────────
+def areas_due(now: datetime) -> date | None:
+    """The latest finished session when the newest list doesn't have it yet. Never from 9:25
+    on a session day until AFTER, when that day's bars have been put right."""
+    d = now.date()
+    if key_dates.session_on_or_after(d) == d and dtime(9, 25) <= now.time() < AFTER:
+        return None
+    if now.time() < AFTER:
+        d -= timedelta(days=1)
+    while key_dates.session_on_or_after(d) != d:
+        d -= timedelta(days=1)
+    have = latest_areas('SPX')
+    return d if have and have['asof'] < d.isoformat() else None
+
+
+def start_areas(day: date) -> None:
+    """Find and save the areas up to `day` in a process of its own, at low priority."""
+    os.makedirs(os.path.join(ROOT, 'logs'), exist_ok=True)
+    with open(os.path.join(ROOT, 'logs', 'lineup_areas.log'), 'a', encoding='utf-8') as log:
+        subprocess.Popen([sys.executable, os.path.join(ROOT, 'tools', 'lineup_areas.py'), '--save', '--quiet', '--day', day.isoformat()],
+                         cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0))

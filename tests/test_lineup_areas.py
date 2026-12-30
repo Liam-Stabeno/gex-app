@@ -46,6 +46,9 @@ def test_the_fullest_bands_first_and_none_overlap():
     # the same landings anywhere from 113 to 115: the one with most time wins
     hours = np.where(lows == 114.25, 9.0, 1.0)
     assert 114.25 in la.pick(prices, hours, lows, 3, 2)
+    # unless the list before had one of them; a fuller band still beats that
+    assert 113.5 in la.pick(prices, hours, lows, 3, 2, before=[113.5, 99])
+    assert 99 not in la.pick(prices, hours, lows, 3, 3, before=[99])
 
 
 def test_an_area_of_the_old_list_gets_narrower_and_stays():
@@ -95,10 +98,22 @@ def test_each_day_uses_the_best_minutes_there_are(three_days):
     assert j["time_from"] == {"SPX 1-min": 1, "SPX 5-min": 1, "SPY 1-min matched to SPX hours": 1} and not j["days_without_minutes"]
     assert j["asof"] == "2026-06-03" and all(a["high"] - a["low"] == 3 for a in j["areas"])
     grid = np.arange(6790, 6815, 0.25)
-    t, _, _ = la.time_profile(["2026-06-01", "2026-06-02", "2026-06-03"], grid)
+    t, _ = la.time_profile(["2026-06-01", "2026-06-02", "2026-06-03"], grid)
     for day, lo, hi in (("2026-06-01", 6800, 6806), ("2026-06-02", 6803, 6809), ("2026-06-03", 6800, 6806)):
         inside = np.interp(hi, grid, t[day]) - np.interp(lo, grid, t[day])
         assert inside == pytest.approx(390, abs=0.5)                  # the whole session, wherever it came from
+
+
+def test_a_day_that_isnt_complete_is_not_saved(three_days):
+    assert la.find(6795, 3, 3, day="2026-06-02")["asof"] == "2026-06-02"
+    with pytest.raises(la.NotReady, match="end 2026-06-03"):
+        la.find(6795, 3, 3, day="2026-06-04")
+    with pytest.raises(la.NotReady, match="own bars"):
+        la.find(6795, 3, 3, day="2026-06-01")                         # only SPY has that day
+
+
+def test_the_search_goes_lower_when_price_did(three_days):
+    assert min(a["low"] for a in la.find(6900, 3, 3)["areas"]) < 6810
 
 
 def test_a_saved_list_is_never_overwritten_and_the_page_uses_it(three_days):

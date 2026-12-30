@@ -531,13 +531,22 @@ def daily_jobs_loop():
             print(f'[daily] job failed: {e}')
 
     run(write_today=False)
-    written_for = None
+    written_for, areas_retry = None, 0.0
     while True:
         time.sleep(600)
         now = datetime.now(_ET)
         if now.weekday() < 5 and now.time() >= dtime(16, 20) and written_for != now.date():
             run(write_today=True)
             written_for = now.date()
+        try:
+            import big_picture              # the Big Picture areas with the finished day in them
+            day = big_picture.areas_due(now)
+            if day and time.time() >= areas_retry:
+                areas_retry = time.time() + 3600        # not saved (that day's bars aren't in yet): again in an hour
+                big_picture.start_areas(day)
+                print(f'[areas] finding the Big Picture areas up to {day}')
+        except Exception as e:  # never kill the thread
+            print(f'[areas] failed to start: {e}')
         try:
             if research.due(now):           # weekly, in its own process: see research.py
                 print(f'[research] weekly rerun started, week ending {research.start(now)}')

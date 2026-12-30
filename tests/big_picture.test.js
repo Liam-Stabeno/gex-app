@@ -9,8 +9,8 @@ const HTML = fs.readFileSync(path.join(__dirname, '..', 'templates', 'big_pictur
 const script = HTML.match(/<script>\n([\s\S]*?)<\/script>/)[1];
 new Function(script);                                    // parses
 const SRC = script.match(/\/\/ ── AREAS START[^\n]*\n([\s\S]*?)\/\/ ── AREAS END ──/)[1];
-const NAMES = 'areaName, areaFill, labelSize, weight, strengthText, topAreas, shownAreas, areaAt, fitLabels, areaText';
-const { areaName, areaFill, labelSize, weight, strengthText, topAreas, shownAreas, areaAt, fitLabels, areaText } = new Function(SRC + `\nreturn { ${NAMES} };`)();
+const NAMES = 'areaName, areaFill, labelSize, weight, strengthText, withToday, topAreas, shownAreas, areaAt, fitLabels, areaText';
+const { areaName, areaFill, labelSize, weight, strengthText, withToday, topAreas, shownAreas, areaAt, fitLabels, areaText } = new Function(SRC + `\nreturn { ${NAMES} };`)();
 
 // n landings, h hours inside (none in a list from before hours were measured)
 const area = (low, high, n, hours) => ({ low, high, days_60: 3, ...(hours == null ? {} : { hours, hours_60: 1.25 }),
@@ -59,6 +59,17 @@ const list = [p('2026-06-25', 'high', 7417.5), p('2026-12-01', 'high', 7417.42),
 const rows = 'Highs  12/29/26 7418.0, 12/1/26 7417.4, +1 earlier\nCloses 12/28/26 7419.0';
 assert.strictEqual(areaText(area(7417.25, 7420.25, list, 8.7), 2), '7417.25 to 7420.25\nPrice spent 8.7 hours here, 1.3 of them in the last 60 sessions\n4 landings on 4 days, 3 of those days in the last 60 sessions\n' + rows);
 assert.strictEqual(areaText(area(7417.25, 7420.25, list), 2), '7417.25 to 7420.25\n4 landings on 4 days, 3 of those days in the last 60 sessions\n' + rows);
+
+// today so far joins the saved list, which stays as it is
+const before = JSON.stringify(all), live = { day: '2026-12-30', hours: [0, 0.5, 0], landed: [[1, 'high', 6940.2], [1, 'open', 6939]] };
+const now2 = withToday(all, live);
+assert.deepStrictEqual(now2.map(a => [a.hours, a.hours_60, a.prices.length, a.days_60]), [[13, 1.25, 9, 3], [5.5, 1.75, 13, 4], [1, 1.25, 7, 3]]);
+assert.deepStrictEqual(now2[1].prices.at(-1), { day: '2026-12-30', kind: 'open', price: 6939 });
+assert.strictEqual(JSON.stringify(all), before);
+assert.ok(areaText(now2[1]).includes('1.8 of them in the last 60 sessions, 30 minutes today\n') && !areaText(now2[0]).includes('today'));
+assert.strictEqual(withToday(all, null), all);           // before the open, or a list with today in it
+assert.strictEqual(withToday(all, { ...live, hours: [1] }), all);        // another list's numbers
+assert.deepStrictEqual(withToday(old, { ...live, hours: [1, 1], landed: [] }).map(a => a.hours), [undefined, undefined]);
 
 // ── candle sizes: added up from 15-minute ones, counted from the 9:30 open ──
 const FR = script.match(/\/\/ ── FRAMES START[^\n]*\n([\s\S]*?)\/\/ ── FRAMES END ──/)[1];

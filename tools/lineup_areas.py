@@ -2,12 +2,17 @@
 Find the narrow SPX areas for the Big Picture chart: 3-point bands where the open, high, low
 and close of different days landed, and how long price spent inside each one.
 
-    python tools/lineup_areas.py [--save] [--from 6760] [--width 3] [--landings 8] [--hours]
+    python tools/lineup_areas.py [--save] [--from 6760] [--width 3] [--landings 8] [--hours] [--day DATE]
+
+The app runs it by itself after every close (big_picture.start_areas); --day is the session the
+list must end with, and nothing is saved while that day's own SPX bars aren't there.
 
 Which areas: every band --width points tall where at least --landings opens, highs, lows and
-closes landed over the last 320 sessions, the fullest first, none overlapping. Areas of the
-newest saved list that have no such band inside them keep their own fullest one, so an area
-gets narrower and never just disappears.
+closes landed over the last 320 sessions, the fullest first, none overlapping. Of equally full
+bands the one on the list before stays, so areas don't shift from day to day for nothing. The
+areas of the newest wider list (the 32 found by hand on 12/29/2026) that have no such band
+inside them keep their own fullest one. The search starts at --from, or lower when price has
+been lower in the last 60 sessions.
 
 Time in an area: each bar's minutes spread evenly over its low-high range. SPX's own bars
 wherever they are saved (1-min, else 5-min). Days before those (1/26/2026) use SPY's 1-min bars
@@ -42,6 +47,11 @@ import saty  # noqa: E402
 SESSIONS, RECENT = 320, 60
 STEP = 0.25                                         # areas start on quarter points
 KINDS = ('open', 'high', 'low', 'close')
+SOURCES = ('SPX 1-min', 'SPX 5-min', 'SPY 1-min matched to SPX hours')
+
+
+class NotReady(Exception):
+    """The day asked for isn't finished, or its own SPX bars aren't saved yet."""
 
 
 def hour_of(t) -> int:
@@ -87,9 +97,10 @@ def minutes_below(bars: list, grid: np.ndarray, minutes: float) -> np.ndarray:
     return np.clip((grid[:, None] - lo) / (hi - lo), 0, 1).sum(axis=1) * minutes
 
 
-def pick(prices, hours, lows, width: float, landings: int, keep=()) -> list:
-    """The lows of the areas: the fullest bands first (most time breaks a tie), none
-    overlapping; then the fullest band inside each area of `keep` that has none yet."""
+def pick(prices, hours, lows, width: float, landings: int, keep=(), before=()) -> list:
+    """The lows of the areas: the fullest bands first (a tie goes to one of `before`, then to
+    the most time), none overlapping; then the fullest band inside each area of `keep` that has
+    none yet."""
     p = np.sort(np.asarray(prices, float))
     n = np.searchsorted(p, lows + width + 1e-9, 'right') - np.searchsorted(p, lows - 1e-9, 'left')
     out = []
@@ -101,7 +112,8 @@ def pick(prices, hours, lows, width: float, landings: int, keep=()) -> list:
                 return True
         return False
 
-    order = np.lexsort((-np.asarray(hours), -n))
+    old = np.isin(np.round(lows / STEP), np.round(np.asarray(before, float) / STEP))
+    order = np.lexsort((-np.asarray(hours), ~old, -n))
     for i in order:
         if n[i] < landings:
             break
@@ -128,49 +140,53 @@ def sessions(symbol: str, interval: str, first: date, until: date) -> dict:
 
 
 def time_profile(days: list, grid: np.ndarray) -> tuple:
-    """({day: minutes_below}, {source: days}, days without any minutes)."""
+    """({day: minutes_below}, {day: where its minutes came from, None without any})."""
     first, last = date.fromisoformat(days[0]), date.fromisoformat(days[-1])
     one, five, spy = (sessions(s, i, first, last) for s, i in (('$SPX', '1m'), ('$SPX', '5m'), ('SPY', '1m')))
     hours = sessions('$SPX', '60m', first, last)
-    out, used, none = {}, {'SPX 1-min': 0, 'SPX 5-min': 0, 'SPY 1-min matched to SPX hours': 0}, []
+    out, used = {}, {}
     for day in days:
         d = date.fromisoformat(day)
         end = saty._close(d)
         full = end.hour * 60 + end.minute - 570
         if len(one.get(d, [])) >= 0.95 * full:
-            src, bars, mins = 'SPX 1-min', one[d], 1
+            src, bars, mins = SOURCES[0], one[d], 1
         elif len(five.get(d, [])) >= 0.95 * full / 5:
-            src, bars, mins = 'SPX 5-min', five[d], 5
+            src, bars, mins = SOURCES[1], five[d], 5
         else:
-            src, bars, mins = 'SPY 1-min matched to SPX hours', None, 1
+            src, bars, mins = SOURCES[2], None, 1
         pairs = [(c['low'], c['high']) for _, c in bars] if bars else spy_as_spx(spy.get(d, []), by_hour(hours.get(d, [])))
-        if not pairs:
-            none.append(day)
-            continue
-        out[day] = minutes_below(pairs, grid, mins)
-        used[src] += 1
-    return out, used, none
+        used[day] = src if pairs else None
+        if pairs:
+            out[day] = minutes_below(pairs, grid, mins)
+    return out, used
 
 
-def find(start: float, width: float, landings: int, keep=()) -> dict:
+def find(start: float, width: float, landings: int, keep=(), before=(), day: str | None = None) -> dict:
+    """The areas up to `day` (the latest finished session without one)."""
     today = datetime.now(ph.ET).date()
     live = ph.load_range('$SPX', saty._ms(today))
     if datetime.now(ph.ET).time() < saty._close(today):
         live = []                                    # a day still going isn't in the list
-    days = big_picture.daily('$SPX', live, today)[-SESSIONS:]
+    days = [d for d in big_picture.daily('$SPX', live, today) if not day or d[0] <= day][-SESSIONS:]
+    if day and days[-1][0] != day:
+        raise NotReady(f'{day} is not in the saved prices yet (they end {days[-1][0]})')
     names, recent = [d[0] for d in days], {d[0] for d in days[-RECENT:]}
     land = [(v, d[0], k) for d in days for k, v in zip(KINDS, d[1:])]
     top = max(d[2] for d in days)
+    start = min(start, min(d[3] for d in days[-RECENT:]) // 10 * 10)
     lows = np.arange(start, top, STEP)
     grid = np.arange(start, top + width + STEP, STEP)
-    spent, used, none = time_profile(names, grid)
+    spent, used = time_profile(names, grid)
+    if day and used[day] not in SOURCES[:2]:
+        raise NotReady(f"{day}: SPX's own bars are not complete yet")
     w = round(width / STEP)
     total = lambda pick_days: sum((spent[d] for d in pick_days if d in spent), np.zeros(len(grid))) / 60  # noqa: E731
     everything, lately = total(names), total(recent)
     inside = lambda t: t[w:w + len(lows)] - t[:len(lows)]  # noqa: E731
     hours, hours_60 = inside(everything), inside(lately)
     areas = []
-    for lo in pick([v for v, *_ in land], hours, lows, width, landings, keep):
+    for lo in pick([v for v, *_ in land], hours, lows, width, landings, keep, before):
         i = round((lo - start) / STEP)
         rows = [x for x in land if lo - 1e-9 <= x[0] <= lo + width + 1e-9]
         areas.append({'low': lo, 'high': lo + width, 'hours': round(float(hours[i]), 2), 'hours_60': round(float(hours_60[i]), 2),
@@ -178,21 +194,26 @@ def find(start: float, width: float, landings: int, keep=()) -> dict:
                       'prices': [{'day': d, 'kind': k, 'price': round(v, 2)} for v, d, k in rows]})
     return {'asof': names[-1], 'symbol': 'SPX', 'width': width,
             'method': f'{width:g}-point bands where at least {landings} opens, highs, lows and closes landed, and the fullest one '
-                      'inside each area of the list before; hours = time price spent inside, a bar\'s minutes spread over its range',
-            'windows': {'days_60': names[-RECENT:][0], 'longest': names[0]}, 'time_from': used, 'days_without_minutes': none, 'areas': areas}
+                      'inside each area of the last wider list; hours = time price spent inside, a bar\'s minutes spread over its range',
+            'windows': {'days_60': names[-RECENT:][0], 'longest': names[0]}, 'time_from': {s: list(used.values()).count(s) for s in SOURCES},
+            'days_without_minutes': [d for d, s in used.items() if not s], 'areas': areas}
 
 
 def save(found: dict) -> str:
+    """The .csv, then the .json under its own name only once it is whole: the page reads it."""
     base = os.path.join(ph.DATA_DIR, f"lineup_areas_{found['asof']}_{found['width']:g}pt")
-    with open(base + '.json', 'x', encoding='utf-8', newline='\n') as f:
-        json.dump(found, f, indent=1)
-    with open(base + '.csv', 'x', encoding='utf-8', newline='') as f:
+    if os.path.exists(base + '.json'):
+        raise FileExistsError(base + '.json')
+    with open(base + '.csv', 'w', encoding='utf-8', newline='') as f:
         w = csv.writer(f)
         w.writerow('low high hours hours_60 landings opens highs lows closes days_and_prices'.split())
         for a in found['areas']:
             w.writerow([a['low'], a['high'], a['hours'], a['hours_60'], len(a['prices']),
                         *(sum(p['kind'] == k for p in a['prices']) for k in KINDS),
                         '; '.join(f"{p['day']} {p['kind']} {p['price']}" for p in a['prices'])])
+    with open(base + '.json.tmp', 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(found, f, indent=1)
+    os.replace(base + '.json.tmp', base + '.json')
     return base + '.json'
 
 
@@ -202,18 +223,27 @@ def main():
     ap.add_argument('--width', type=float, default=3)
     ap.add_argument('--landings', type=int, default=8)
     ap.add_argument('--hours', action='store_true', help="fetch Yahoo's SPX hours first")
+    ap.add_argument('--day', help='the session the list must end with (YYYY-MM-DD)')
     ap.add_argument('--save', action='store_true')
+    ap.add_argument('--quiet', action='store_true', help='one line instead of every area')
     a = ap.parse_args()
     if a.hours:
         print('SPX hours added:', save_hours())
-    old = big_picture.latest_areas('SPX')
-    found = find(a.start, a.width, a.landings, [(x['low'], x['high']) for x in old['areas']] if old else [])
+    wide, last = big_picture.latest_areas('SPX', wider_than=a.width), big_picture.latest_areas('SPX')
+    try:
+        found = find(a.start, a.width, a.landings, [(x['low'], x['high']) for x in wide['areas']] if wide else (),
+                     [x['low'] for x in last['areas']] if last and last.get('width') == a.width else (), a.day)
+    except NotReady as e:
+        sys.exit(f'{datetime.now(ph.ET):%Y-%m-%d %H:%M} ET not saved: {e}')
     print(f"{found['asof']}: {len(found['areas'])} areas since {found['windows']['longest']}, time from {found['time_from']}, "
           f"no minutes for {found['days_without_minutes'] or 'no day'}")
-    for x in sorted(found['areas'], key=lambda x: -x['hours']):
+    for x in [] if a.quiet else sorted(found['areas'], key=lambda x: -x['hours']):
         print(f"  {x['low']:.2f}-{x['high']:.2f}  {x['hours']:5.1f} h ({x['hours_60']:.1f} in the last {RECENT})  x{len(x['prices'])}")
     if a.save:
-        print('saved', save(found))
+        try:
+            print('saved', save(found))
+        except FileExistsError as e:
+            sys.exit(f'already saved: {e}')
 
 
 if __name__ == '__main__':

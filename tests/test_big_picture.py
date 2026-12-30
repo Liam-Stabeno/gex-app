@@ -4,9 +4,10 @@ saved list of areas. The page side is tests/big_picture.test.js.
 Run from the project root:   python -m pytest tests/test_big_picture.py -q
 """
 import json
+import os
 import sys
 import threading
-from datetime import date, datetime, time as dtime
+from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 
 import flask
@@ -103,6 +104,47 @@ def test_the_newest_readable_list_is_used(tmp_path):
     assert bp.latest_areas("SPX", str(tmp_path))["asof"] == "2026-12-29"
 
 
+def test_a_wider_list_can_be_asked_for_and_a_changed_file_is_read_again(tmp_path):
+    areas_file(tmp_path, "2026-12-01")                                  # the first kind: 8 points, not said
+    narrow = tmp_path / "lineup_areas_2026-12-29_3pt.json"
+    narrow.write_text(json.dumps({"asof": "2026-12-29", "symbol": "SPX", "width": 3, "areas": [{"low": 1, "high": 4}]}), encoding="utf-8")
+    assert bp.latest_areas("SPX", str(tmp_path))["width"] == 3
+    assert bp.latest_areas("SPX", str(tmp_path), wider_than=3)["asof"] == "2026-12-01"
+    assert bp.latest_areas("SPX", str(tmp_path), wider_than=8) is None
+    narrow.write_text("{}", encoding="utf-8")
+    os.utime(narrow, ns=(1, 1))
+    assert bp.latest_areas("SPX", str(tmp_path))["asof"] == "2026-12-01"
+
+
+def test_what_today_adds_to_the_areas():
+    """Three minutes: 100-110, 104 flat, 109-111; the pre-market bar and one after the bell don't count."""
+    def c(h, m, o, hi, lo):
+        return {"datetime": ms(MON, h, m), "open": o, "high": hi, "low": lo, "close": lo, "volume": 0}
+    minutes = [c(9, 29, 50, 200, 50), c(9, 30, 104.5, 110, 100), c(9, 31, 104, 104, 104), c(9, 32, 109, 111, 109), c(16, 0, 300, 300, 300)]
+    found = {"asof": "2026-11-27", "areas": [{"low": 103, "high": 106}, {"low": 109, "high": 112}, {"low": 299, "high": 302}]}
+    t = bp.today_in_areas(found, minutes, MON)
+    assert t["day"] == "2026-11-30" and t["hours"] == [pytest.approx(1.3 / 60, abs=1e-3), pytest.approx(1.1 / 60, abs=1e-3), 0]
+    assert t["landed"] == [[0, "open", 104.5], [1, "high", 111]]
+    assert bp.today_in_areas({**found, "asof": "2026-11-30"}, minutes, MON) is None       # the list has today already
+    assert bp.today_in_areas(found, minutes[:1], MON) is None and bp.today_in_areas(None, minutes, MON) is None
+
+
+def test_a_new_list_is_due_after_each_close(tmp_path, monkeypatch):
+    monkeypatch.setattr(ph, "DATA_DIR", str(tmp_path))
+    holiday = date(2026, 11, 26)
+    monkeypatch.setattr(key_dates, "session_on_or_after", lambda d, *a: d if d.weekday() < 5 and d != holiday else d + timedelta(days=1))
+    at = lambda d, h, m: datetime.combine(d, dtime(h, m), ph.ET)  # noqa: E731
+    assert bp.areas_due(at(MON, 17, 0)) is None                         # no list to follow on from
+    areas_file(tmp_path, "2026-11-25")
+    assert bp.areas_due(at(FRI, 9, 0)) is None                          # Thursday was a holiday, Wednesday is in
+    assert bp.areas_due(at(FRI, 16, 19)) is None and bp.areas_due(at(FRI, 16, 20)) == FRI
+    assert bp.areas_due(at(date(2026, 11, 28), 11, 0)) == FRI           # missed: the weekend, or before the next open
+    assert bp.areas_due(at(MON, 9, 0)) == FRI and bp.areas_due(at(MON, 9, 25)) is None
+    areas_file(tmp_path, "2026-11-27")
+    assert bp.areas_due(at(MON, 9, 0)) is None and bp.areas_due(at(MON, 23, 0)) == MON
+    assert not bp.in_session(at(holiday, 11, 0)) and not bp.in_session(at(MON, 9, 29)) and bp.in_session(at(MON, 9, 30))
+
+
 def test_the_routes(data, monkeypatch):
     areas_file(data, "2026-11-27")
     now = datetime.now(ph.ET).date()
@@ -118,6 +160,7 @@ def test_the_routes(data, monkeypatch):
     assert last["bar"] == ([now.isoformat(), 200, 201, 199, 200] if live else None)
     steps = [now.isoformat(), quarter(now, 9, 30), [[0, 200, 201, 199, 200]]] if live else None
     assert last["steps"] == steps
+    assert last["live"] in (True, False) and (last["areas_today"] or {"hours": [0]})["hours"] == [0]
     days = web.get("/api/big_picture/SPX?intraday=1").get_json()
     assert days[0][0] == "2026-11-27" and (not live or days[-1] == steps)
     assert web.get("/api/big_picture/QQQ").status_code == 404

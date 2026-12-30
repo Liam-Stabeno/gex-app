@@ -56,7 +56,7 @@
 <div id="box"><div id="chart"></div><div id="msg">Loading…</div><div id="tip"></div></div>
 <script>
 const PANEL = 'big';      // what GEXDash.exe's self-test reads from each window
-const POLL_MS = 5000;
+const LIVE_MS = 1000, IDLE_MS = 5000;      // how often to ask for today: in a session, outside one
 const $ = id => document.getElementById(id);
 
 // ── AREAS START (tests/big_picture.test.js) ──
@@ -70,6 +70,15 @@ const strengthText = (a, by) => by === 'time' && a.hours != null ? `${a.hours.to
 function weight(a, areas, by) {
     const n = areas.map(x => strength(x, by)), lo = Math.min(...n), hi = Math.max(...n);
     return hi > lo ? (strength(a, by) - lo) / (hi - lo) : 1;
+}
+// a saved list with today so far added in: {day, hours: [one per area], landed: [[area, kind, price]]}
+function withToday(list, today) {
+    if (!today || today.hours.length !== list.length) return list;
+    return list.map((a, i) => {
+        const landed = today.landed.filter(x => x[0] === i).map(x => ({ day: today.day, kind: x[1], price: x[2] }));
+        return { ...a, prices: a.prices.concat(landed), days_60: a.days_60 + (landed.length ? 1 : 0),
+                 ...(a.hours == null ? {} : { hours: a.hours + today.hours[i], hours_60: a.hours_60 + today.hours[i], today: today.hours[i] }) };
+    });
 }
 const topAreas = (areas, by) => new Set([...areas].sort((a, b) => strength(b, by) - strength(a, by)).slice(0, TOP));
 // whole points, a half going inward: 6938.5-6946.5 is 6939–6946
@@ -98,7 +107,7 @@ const mdy = d => `${+d.slice(5, 7)}/${+d.slice(8, 10)}/${d.slice(2, 4)}`;
 // what the hover box says: the counts, then each kind's days, newest first
 function areaText(a, most = 4) {
     const lines = [`${a.low.toFixed(2)} to ${a.high.toFixed(2)}`];
-    if (a.hours != null) lines.push(`Price spent ${a.hours.toFixed(1)} hours here, ${a.hours_60.toFixed(1)} of them in the last 60 sessions`);
+    if (a.hours != null) lines.push(`Price spent ${a.hours.toFixed(1)} hours here, ${a.hours_60.toFixed(1)} of them in the last 60 sessions${a.today >= 1 / 120 ? `, ${Math.round(a.today * 60)} minutes today` : ''}`);
     lines.push(`${landings(a)} landings on ${new Set(a.prices.map(p => p.day)).size} days, ${a.days_60} of those days in the last 60 sessions`);
     for (const [kind, name] of [['high', 'Highs '], ['low', 'Lows  '], ['open', 'Opens '], ['close', 'Closes']]) {
         const p = a.prices.filter(x => x.kind === kind).reverse();
@@ -163,7 +172,7 @@ const keep = () => { try { localStorage.setItem('bigPicture', JSON.stringify(opt
 
 // daily: [date, o, h, l, c]; sessions: the days in 15-minute candles (null until wanted);
 // bars: the candles on the chart, byDay: those by date
-let daily = [], sessions = null, bars = [], byDay = new Map(), byTime = new Map(), areas = [], asof = null, hot = null, chart, series, draw;
+let daily = [], sessions = null, bars = [], byDay = new Map(), byTime = new Map(), saved = [], areas = [], asof = null, hot = null, chart, series, draw;
 
 // Eastern 24-hour or Pacific 12-hour, the dashboard's own setting
 const CLOCKS = { et: { tz: 'America/New_York', hour12: false, tag: 'ET', name: 'ET 24h' }, pt: { tz: 'America/Los_Angeles', hour12: true, tag: 'PT', name: 'PT 12h' } };
@@ -292,7 +301,7 @@ function buttons() {
     $('strong-btn').classList.toggle('active', opt.strong);
     document.querySelectorAll('[data-by]').forEach(b => b.classList.toggle('active', b.dataset.by === opt.by));
 }
-const note = () => { $('status').textContent = `${asof ? `areas as of ${mdy(asof)}` : 'no saved areas'} · ${FRAME_NAMES[opt.frame]} candles${bars.length ? ` since ${mdy(dayOf(bars[0]))}` : ''}`; };
+const note = () => { $('status').textContent = `${asof ? `areas as of ${mdy(asof)}${areas !== saved ? ' + today so far' : ''}` : 'no saved areas'} · ${FRAME_NAMES[opt.frame]} candles${bars.length ? ` since ${mdy(dayOf(bars[0]))}` : ''}`; };
 
 // the scale at the top: the list's weakest and strongest, in the bands' own shades
 let since = null;
@@ -331,7 +340,7 @@ function setBars(fit) {
 
 async function load(first) {
     const [j, days] = await Promise.all([get(''), opt.frame || sessions ? get('?intraday=1') : null]);
-    daily = j.bars; areas = j.areas ? j.areas.areas : []; asof = j.areas ? j.areas.asof : null;
+    daily = j.bars; saved = areas = j.areas ? j.areas.areas : []; todayKey = ''; asof = j.areas ? j.areas.asof : null;
     since = j.areas && j.areas.windows ? j.areas.windows.longest : null; legend();
     if (days) sessions = days;
     setBars(first);
@@ -350,6 +359,19 @@ async function setFrame(min) {
     setBars(true);
 }
 
+// what today has added to the areas so far (saved: the list as it is on disk)
+let todayKey = '';
+function updateAreas(today) {
+    const key = JSON.stringify(today || null);
+    if (key === todayKey) return;
+    todayKey = key;
+    const at = areas.indexOf(hot);
+    areas = withToday(saved, today);
+    hot = at >= 0 ? areas[at] : null;
+    if (hot) $('tip').textContent = areaText(hot);
+    legend(); draw.redraw();
+}
+
 // today so far, on the chart: its candles from the last one shown on
 function updateToday(j) {
     if (j.bar && daily.length && j.bar[0] === daily[daily.length - 1][0]) daily[daily.length - 1] = j.bar;
@@ -366,16 +388,18 @@ function updateToday(j) {
     if (!onCandle) showDay(bars[bars.length - 1]);
 }
 
-let busy = false;
+let busy = false, live = false, asked = 0;
 async function tick() {
-    if (document.hidden || busy) return;
-    busy = true;
+    if (document.hidden || busy || Date.now() - asked < (live ? LIVE_MS : IDLE_MS) - 100) return;
+    busy = true; asked = Date.now();
     try {
-        if (!bars.length || (opt.frame && !sessions)) { await load(true); return; }
+        if (!bars.length || (opt.frame && !sessions)) { await load(true); asked = 0; return; }      // then today's, a second later
         const j = await get('?last=1');
+        live = j.live;
         // another list of areas, or a new day's first candle: load it all again
         if (j.asof !== asof || (j.bar && j.bar[0] > daily[daily.length - 1][0])) await load(false);
         else updateToday(j);
+        updateAreas(j.areas_today);
         note();
     } catch (_) {
         $('status').textContent = 'the server isn\'t answering, trying again';
@@ -419,7 +443,7 @@ wirePin();
 buttons();
 build();
 tick();
-setInterval(tick, POLL_MS);
+setInterval(tick, LIVE_MS);
 document.addEventListener('visibilitychange', tick);
 </script>
 </body>
