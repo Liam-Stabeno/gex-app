@@ -35,20 +35,23 @@
 <div class="bar">
     <h1>BIG PICTURE · SPX</h1>
     <span id="spot">—</span><span id="change"></span>
+    <span class="grp" id="frames" title="How much time one candle covers. Hours are counted from the 9:30 ET open, so the day's last 1 hour candle is 30 minutes and its second 4 hour candle 2 and a half hours.">
+        <button class="btn" data-frame="0">DAILY</button><button class="btn" data-frame="240">4 HOUR</button><button class="btn" data-frame="60">1 HOUR</button><button class="btn" data-frame="30">30 MIN</button><button class="btn" data-frame="15">15 MIN</button></span>
     <span class="grp" id="ranges" title="How far back to show. Drag to scroll, wheel to zoom, double-click the price axis to fit it again.">
-        <button class="btn" data-range="63">3M</button><button class="btn" data-range="126">6M</button><button class="btn" data-range="250">1Y</button><button class="btn" data-range="500">2Y</button><button class="btn" data-range="0">ALL</button></span>
+        <button class="btn" data-range="5">1W</button><button class="btn" data-range="21">1M</button><button class="btn" data-range="63">3M</button><button class="btn" data-range="126">6M</button><button class="btn" data-range="250">1Y</button><button class="btn" data-range="500">2Y</button><button class="btn" data-range="0">ALL</button></span>
     <span class="grp">
         <button class="btn" id="areas-btn" title="Show or hide the areas where the open, high, low and close of different days line up">AREAS</button>
-        <button class="btn" id="strong-btn" title="Only the areas that 10 or more different days of the past year landed in, and the ones you kept">10+ DAYS ONLY</button></span>
+        <button class="btn" id="strong-btn" title="Only the 15 strongest areas">TOP 15 ONLY</button></span>
+    <span class="grp" id="by" title="What makes an area strong: how long price spent inside it, or how many opens, highs, lows and closes landed in it">
+        <button class="btn" data-by="time">BY TIME</button><button class="btn" data-by="landings">BY LANDINGS</button></span>
+    <button class="btn" id="clock-btn" title="Show times in Eastern (24-hour) or Pacific (12-hour), here and on the dashboard"></button>
     <button class="btn" id="pin-top" style="display:none" title="Keep this window above every other window">&#128204; KEEP ON TOP</button>
     <span id="status">loading…</span>
 </div>
 <div class="bar">
     <span id="ohlc">&nbsp;</span>
-    <span class="key" style="margin-left:auto"><i style="background:rgba(51,140,237,.5)"></i>Kept</span>
-    <span class="key"><i style="background:rgba(0,168,136,.5)"></i>10 or more days</span>
-    <span class="key"><i style="background:rgba(0,168,136,.26)"></i>Fewer days</span>
-    <span class="key" title="A map of where past days opened, turned and closed. Tested on 643 days: price turned at these areas no more often than at the same areas moved 12-44 points.">Days = in the past year · a map, not a signal</span>
+    <span class="key" id="scale" style="margin-left:auto" title="Brighter band, bigger label: a stronger area"></span>
+    <span class="key" title="A map of where past days opened, turned and closed. Tested on 643 days: price turned at these areas no more often than at the same areas moved 12-44 points, and areas where more days lined up did no better."><span id="since"></span>a map, not a signal</span>
 </div>
 <div id="box"><div id="chart"></div><div id="msg">Loading…</div><div id="tip"></div></div>
 <script>
@@ -57,26 +60,46 @@ const POLL_MS = 5000;
 const $ = id => document.getElementById(id);
 
 // ── AREAS START (tests/big_picture.test.js) ──
-const STRONG_DAYS = 10;
-const isKept = a => a.group === 'kept', isStrong = a => a.days_year >= STRONG_DAYS;
+const TOP = 15;
+// what ranks an area: the hours price spent inside it, or how many opens, highs, lows and
+// closes landed in it (all an older list has)
+const landings = a => a.prices.length;
+const strength = (a, by) => by === 'time' && a.hours != null ? a.hours : landings(a);
+const strengthText = (a, by) => by === 'time' && a.hours != null ? `${a.hours.toFixed(1)}h` : `×${landings(a)}`;
+// 0 for the weakest area on the list, 1 for the strongest
+function weight(a, areas, by) {
+    const n = areas.map(x => strength(x, by)), lo = Math.min(...n), hi = Math.max(...n);
+    return hi > lo ? (strength(a, by) - lo) / (hi - lo) : 1;
+}
+const topAreas = (areas, by) => new Set([...areas].sort((a, b) => strength(b, by) - strength(a, by)).slice(0, TOP));
 // whole points, a half going inward: 6938.5-6946.5 is 6939–6946
 const areaName = a => `${Math.round(a.low)}–${Math.ceil(a.high - 0.5)}`;
-const areaFill = (a, hot) => isKept(a) ? `rgba(51,140,237,${hot ? 0.75 : 0.5})` : `rgba(0,168,136,${(isStrong(a) ? 0.5 : 0.26) + (hot ? 0.25 : 0)})`;
-const shownAreas = (areas, on, strongOnly) => !on ? [] : areas.filter(a => !strongOnly || isStrong(a) || isKept(a));
-const areaAt = (areas, price) => areas.find(a => price >= a.low && price <= a.high) || null;
-// labels [{y, days, kept}] that fit without touching, most days first (kept ones before those):
-// zooming in brings the others back
+// nearly dark to full; the curve keeps the middle dark, so the strong ones stand clear of it
+const areaFill = w => `rgba(0,176,142,${(0.08 + 0.9 * Math.pow(w, 1.5)).toFixed(2)})`;
+const labelSize = w => Math.round(10 + 4 * w);
+// weakest first, so a stronger one is drawn over it where they touch
+function shownAreas(areas, on, topOnly, by) {
+    const top = topOnly && on ? topAreas(areas, by) : null;
+    return !on ? [] : areas.filter(a => !top || top.has(a)).sort((a, b) => strength(a, by) - strength(b, by));
+}
+// the area at a price, or the nearest one within `slack` points: zoomed out, a band is a pixel or two
+function areaAt(areas, price, slack = 0) {
+    const off = a => Math.max(a.low - price, price - a.high, 0);
+    return areas.reduce((best, a) => off(a) <= slack && (!best || off(a) < off(best)) ? a : best, null);
+}
+// labels [{y, rank}] that fit without touching, strongest first: zooming in brings the others back
 function fitLabels(items, gap, top, bottom) {
     const out = [];
-    for (const it of [...items].sort((a, b) => b.kept - a.kept || b.days - a.days))
+    for (const it of [...items].sort((a, b) => b.rank - a.rank))
         if (it.y >= top && it.y <= bottom && out.every(o => Math.abs(o.y - it.y) >= gap)) out.push(it);
     return out;
 }
 const mdy = d => `${+d.slice(5, 7)}/${+d.slice(8, 10)}/${d.slice(2, 4)}`;
 // what the hover box says: the counts, then each kind's days, newest first
 function areaText(a, most = 4) {
-    const lines = [`${areaName(a)}${isKept(a) ? '  (kept)' : ''}`,
-                   `${a.days_year} days in the past year, ${a.days_60} in the last 60 sessions`];
+    const lines = [`${a.low.toFixed(2)} to ${a.high.toFixed(2)}`];
+    if (a.hours != null) lines.push(`Price spent ${a.hours.toFixed(1)} hours here, ${a.hours_60.toFixed(1)} of them in the last 60 sessions`);
+    lines.push(`${landings(a)} landings on ${new Set(a.prices.map(p => p.day)).size} days, ${a.days_60} of those days in the last 60 sessions`);
     for (const [kind, name] of [['high', 'Highs '], ['low', 'Lows  '], ['open', 'Opens '], ['close', 'Closes']]) {
         const p = a.prices.filter(x => x.kind === kind).reverse();
         if (p.length) lines.push(`${name} ${p.slice(0, most).map(x => `${mdy(x.day)} ${x.price.toFixed(1)}`).join(', ')}${p.length > most ? `, +${p.length - most} earlier` : ''}`);
@@ -85,11 +108,69 @@ function areaText(a, most = 4) {
 }
 // ── AREAS END ──
 
-const opt = Object.assign({ range: 250, areas: true, strong: false }, (() => {
+// ── FRAMES START (tests/big_picture.test.js) ──
+const STEP_MIN = 15;      // the server's intraday candles; the longer ones are added up from them
+// sessions [[date, epoch of 9:30, [[n, o, h, l, c], ...]], ...] -> candles of `min` minutes
+// counted from the open: [epoch, o, h, l, c, date]
+function frameBars(sessions, min) {
+    const k = min / STEP_MIN, out = [];
+    for (const [day, first, steps] of sessions) {
+        let g = -1, b = null;
+        for (const [n, o, h, l, c] of steps) {
+            if (b && Math.floor(n / k) === g) { b[2] = Math.max(b[2], h); b[3] = Math.min(b[3], l); b[4] = c; continue; }
+            g = Math.floor(n / k);
+            out.push(b = [first + g * min * 60, o, h, l, c, day]);
+        }
+    }
+    return out;
+}
+const dayOf = b => b[5] || b[0];
+// the index where the last n sessions start (0 sessions: everything)
+function rangeStart(bars, n) {
+    if (!n) return 0;
+    let i = bars.length, seen = 0;
+    while (i > 0) {
+        if (i === bars.length || dayOf(bars[i - 1]) !== dayOf(bars[i])) { if (seen === n) break; seen++; }
+        i--;
+    }
+    return i;
+}
+// where a day's open, high, low or close sits among its candles: that candle's time
+function priceTime(dayBars, kind) {
+    if (!dayBars || !dayBars.length) return null;
+    const pick = { open: () => dayBars[0], close: () => dayBars[dayBars.length - 1],
+                   high: () => dayBars.reduce((a, b) => (b[2] > a[2] ? b : a)), low: () => dayBars.reduce((a, b) => (b[3] < a[3] ? b : a)) }[kind];
+    return pick()[0];
+}
+// today's candles as they stand, put onto the ones shown: [the new list, the candles that are new
+// or changed]. The list handed in is left alone (in daily view it is the page's own daily list)
+function mergeToday(bars, today) {
+    const last = bars[bars.length - 1], news = last ? today.filter(b => b[0] >= last[0]) : today;
+    if (!news.length) return [bars, news];
+    return [(last && news[0][0] === last[0] ? bars.slice(0, -1) : bars).concat(news), news];
+}
+// ── FRAMES END ──
+
+const FRAME_NAMES = { 0: 'daily', 240: '4 hour', 60: '1 hour', 30: '30 minute', 15: '15 minute' };
+// each candle size keeps its own range; these are the ranges it starts with
+const RANGES = { 0: 250, 240: 126, 60: 21, 30: 21, 15: 5 };
+const opt = Object.assign({ frame: 0, areas: true, strong: false, by: 'time' }, (() => {
     try { return JSON.parse(localStorage.getItem('bigPicture')) || {}; } catch (_) { return {}; } })());
+if (!(opt.frame in FRAME_NAMES)) opt.frame = 0;
+opt.ranges = { ...RANGES, ...(opt.range != null ? { 0: opt.range } : {}), ...opt.ranges };
+delete opt.range;
 const keep = () => { try { localStorage.setItem('bigPicture', JSON.stringify(opt)); } catch (_) {} };
 
-let bars = [], areas = [], asof = null, hot = null, chart, series, draw;
+// daily: [date, o, h, l, c]; sessions: the days in 15-minute candles (null until wanted);
+// bars: the candles on the chart, byDay: those by date
+let daily = [], sessions = null, bars = [], byDay = new Map(), byTime = new Map(), areas = [], asof = null, hot = null, chart, series, draw;
+
+// Eastern 24-hour or Pacific 12-hour, the dashboard's own setting
+const CLOCKS = { et: { tz: 'America/New_York', hour12: false, tag: 'ET', name: 'ET 24h' }, pt: { tz: 'America/Los_Angeles', hour12: true, tag: 'PT', name: 'PT 12h' } };
+const readClock = () => { try { return localStorage.getItem('clock') === 'pt' ? 'pt' : 'et'; } catch (_) { return 'et'; } };
+let clock = readClock();
+const timeText = t => new Date(t * 1000).toLocaleTimeString('en-US', { timeZone: CLOCKS[clock].tz, hour12: CLOCKS[clock].hour12, hour: CLOCKS[clock].hour12 ? 'numeric' : '2-digit', minute: '2-digit', ...(CLOCKS[clock].hour12 ? {} : { hourCycle: 'h23' }) });
+const dayText = (d, o) => new Date(d + 'T12:00:00Z').toLocaleDateString('en-US', { timeZone: 'UTC', ...o });
 
 // the areas across the whole chart behind the candles; their names and days on the right, in
 // front; for the area under the mouse, a dot at every price that is in it
@@ -104,11 +185,14 @@ class AreaDraw {
     paneViews() { return this._views; }
     redraw() { this._req && this._req(); }
     _bands(ctx, size) {
-        for (const a of shownAreas(areas, opt.areas, opt.strong)) {
+        for (const a of shownAreas(areas, opt.areas, opt.strong, opt.by)) {
             const y1 = this._series.priceToCoordinate(a.high), y2 = this._series.priceToCoordinate(a.low);
             if (y1 == null || y2 == null || y2 < 0 || y1 > size.height) continue;
-            ctx.fillStyle = areaFill(a, a === hot);
-            ctx.fillRect(0, y1, size.width, Math.max(1.5, y2 - y1));
+            const h = Math.max(3, y2 - y1), top = (y1 + y2 - h) / 2;       // never too thin to see
+            ctx.fillStyle = '#12121a'; ctx.fillRect(0, top, size.width, h);  // hides a weaker one it touches
+            ctx.fillStyle = areaFill(weight(a, areas, opt.by));
+            ctx.fillRect(0, top, size.width, h);
+            if (a === hot) { ctx.fillStyle = '#ffb300'; ctx.fillRect(0, top - 1, size.width, 1); ctx.fillRect(0, top + h, size.width, 1); }
         }
     }
     _labels(ctx, size) {
@@ -116,17 +200,20 @@ class AreaDraw {
             const ts = this._chart.timeScale();
             ctx.fillStyle = '#ffb300'; ctx.strokeStyle = '#12121a'; ctx.lineWidth = 1;
             for (const p of hot.prices) {
-                const x = ts.timeToCoordinate(p.day), y = this._series.priceToCoordinate(p.price);
+                const t = opt.frame ? priceTime(byDay.get(p.day), p.kind) : p.day;
+                const x = t == null ? null : ts.timeToCoordinate(t), y = this._series.priceToCoordinate(p.price);
                 if (x == null || y == null || x < 0 || x > size.width) continue;
                 ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
             }
         }
-        const items = shownAreas(areas, opt.areas, opt.strong).map(a => ({ a, y: this._series.priceToCoordinate((a.low + a.high) / 2), days: a.days_year, kept: isKept(a) }));
-        ctx.font = "11px 'Courier New', monospace"; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
-        for (const { a, y } of fitLabels(items.filter(i => i.y != null), 14, 6, size.height - 6)) {
-            const text = `${areaName(a)} · ${a.days_year}d`, w = ctx.measureText(text).width;
-            ctx.fillStyle = 'rgba(14,14,22,0.85)'; ctx.fillRect(size.width - w - 10, y - 7, w + 8, 14);
-            ctx.fillStyle = a === hot ? '#ffb300' : isStrong(a) || isKept(a) ? '#ffffff' : '#b4b4c4';
+        const items = shownAreas(areas, opt.areas, opt.strong, opt.by).map(a => ({ a, y: this._series.priceToCoordinate((a.low + a.high) / 2), rank: strength(a, opt.by) })), top = topAreas(areas, opt.by);
+        ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+        for (const { a, y } of fitLabels(items.filter(i => i.y != null), 16, 8, size.height - 8)) {
+            const px = labelSize(weight(a, areas, opt.by));
+            ctx.font = `${top.has(a) ? 'bold ' : ''}${px}px 'Courier New', monospace`;
+            const text = `${areaName(a)} ${strengthText(a, opt.by)}`, w = ctx.measureText(text).width;
+            ctx.fillStyle = 'rgba(14,14,22,0.85)'; ctx.fillRect(size.width - w - 10, y - px / 2 - 1, w + 8, px + 2);
+            ctx.fillStyle = a === hot ? '#ffb300' : top.has(a) ? '#ffffff' : '#b4b4c4';
             ctx.fillText(text, size.width - 6, y + 0.5);
         }
     }
@@ -140,7 +227,11 @@ function build() {
         grid: { vertLines: { color: '#1a1a2a' }, horzLines: { visible: false } },
         crosshair: { mode: L.CrosshairMode.Normal },
         rightPriceScale: { borderColor: '#1e1e2e', scaleMargins: { top: 0.04, bottom: 0.04 } },
-        timeScale: { borderColor: '#1e1e2e', rightOffsetPixels: 128, minBarSpacing: 0.05 },
+        // (daily candles carry a date, not a moment: null leaves their axis to the library)
+        localization: { timeFormatter: t => typeof t === 'number' ? `${dayText(dayOf(byTime.get(t) || [new Date(t * 1000).toISOString().slice(0, 10)]), { month: 'short', day: 'numeric' })} ${timeText(t)} ${CLOCKS[clock].tag}`
+                                                                 : dayText(typeof t === 'string' ? t : new Date(Date.UTC(t.year, t.month - 1, t.day)).toISOString().slice(0, 10), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) },
+        timeScale: { borderColor: '#1e1e2e', rightOffsetPixels: 142, minBarSpacing: 0.05,
+                     tickMarkFormatter: (t, type) => typeof t !== 'number' ? null : type >= 3 ? timeText(t) : dayText(new Date(t * 1000).toISOString().slice(0, 10), type === 2 ? { month: 'short', day: 'numeric' } : type === 1 ? { month: 'short' } : { year: 'numeric' }) },
     });
     series = chart.addSeries(L.CandlestickSeries, { upColor: '#00ff88', downColor: '#ff4466', borderVisible: false,
         wickUpColor: '#00ff88', wickDownColor: '#ff4466', priceLineColor: '#00d4ff', priceFormat: { type: 'price', precision: 2, minMove: 0.01 } });
@@ -152,18 +243,20 @@ function build() {
 const candle = b => ({ time: b[0], open: b[1], high: b[2], low: b[3], close: b[4] });
 const f2 = v => v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-function showRange(n) {
-    const count = n ? Math.min(n, bars.length) : bars.length, w = $('chart').clientWidth - chart.priceScale('right').width();
+function showRange() {
+    const count = bars.length - rangeStart(bars, opt.ranges[opt.frame]), w = $('chart').clientWidth - chart.priceScale('right').width();
     const room = 128 * count / Math.max(200, w - 128);          // the labels' width, in candles
     chart.priceScale('right').applyOptions({ autoScale: true });
     chart.timeScale().setVisibleLogicalRange({ from: bars.length - count - 0.5, to: bars.length - 0.5 + room });
 }
 
+let onCandle = false;                     // the mouse is on a candle: the line on top stays on it
 function hover(p) {
-    const at = p && p.point && p.time ? bars.find(b => b[0] === p.time) : null;
+    const at = p && p.point && p.time ? byTime.get(p.time) : null;
+    onCandle = !!at;
     showDay(at || bars[bars.length - 1]);
     const price = p && p.point ? series.coordinateToPrice(p.point.y) : null;
-    const a = price == null ? null : areaAt(shownAreas(areas, opt.areas, opt.strong), price);
+    const a = price == null ? null : areaAt(shownAreas(areas, opt.areas, opt.strong, opt.by), price, Math.abs(series.coordinateToPrice(0) - series.coordinateToPrice(4)));
     if (a !== hot) { hot = a; draw.redraw(); }
     const tip = $('tip');
     tip.style.display = a ? 'block' : 'none';
@@ -176,12 +269,12 @@ function hover(p) {
 
 function showDay(b) {
     if (!b) return;
-    const [y, m, d] = b[0].split('-').map(Number), day = new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short', month: 'numeric', day: 'numeric', year: 'numeric' });
-    $('ohlc').textContent = `${day}   O ${f2(b[1])}   H ${f2(b[2])}   L ${f2(b[3])}   C ${f2(b[4])}   range ${(b[2] - b[3]).toFixed(1)}`;
+    const day = dayText(dayOf(b), { weekday: 'short', month: 'numeric', day: 'numeric', year: 'numeric' });
+    $('ohlc').textContent = `${day}${opt.frame ? ` ${timeText(b[0])} ${CLOCKS[clock].tag}` : ''}   O ${f2(b[1])}   H ${f2(b[2])}   L ${f2(b[3])}   C ${f2(b[4])}   range ${(b[2] - b[3]).toFixed(1)}`;
 }
 
 function showSpot() {
-    const b = bars[bars.length - 1], prev = bars[bars.length - 2];
+    const b = daily[daily.length - 1], prev = daily[daily.length - 2];     // against yesterday's close, whatever the candles
     if (!b) return;
     $('spot').textContent = f2(b[4]);
     if (!prev) return;
@@ -191,22 +284,86 @@ function showSpot() {
 }
 
 function buttons() {
-    document.querySelectorAll('[data-range]').forEach(b => b.classList.toggle('active', +b.dataset.range === opt.range));
+    document.querySelectorAll('[data-frame]').forEach(b => b.classList.toggle('active', +b.dataset.frame === opt.frame));
+    document.querySelectorAll('[data-range]').forEach(b => b.classList.toggle('active', +b.dataset.range === opt.ranges[opt.frame]));
+    $('clock-btn').textContent = CLOCKS[clock].name;
+    $('clock-btn').style.display = opt.frame ? '' : 'none';               // a daily candle has no time of day
     $('areas-btn').classList.toggle('active', opt.areas);
     $('strong-btn').classList.toggle('active', opt.strong);
+    document.querySelectorAll('[data-by]').forEach(b => b.classList.toggle('active', b.dataset.by === opt.by));
 }
-const note = () => { $('status').textContent = `${asof ? `areas as of ${mdy(asof)}` : 'no saved areas'} · daily candles`; };
+const note = () => { $('status').textContent = `${asof ? `areas as of ${mdy(asof)}` : 'no saved areas'} · ${FRAME_NAMES[opt.frame]} candles${bars.length ? ` since ${mdy(dayOf(bars[0]))}` : ''}`; };
+
+// the scale at the top: the list's weakest and strongest, in the bands' own shades
+let since = null;
+function legend() {
+    const order = [...areas].sort((a, b) => strength(a, opt.by) - strength(b, opt.by)), ago = since ? ` since ${mdy(since)}` : '';
+    $('scale').innerHTML = !order.length ? '' : `${strengthText(order[0], opt.by)}<i style="width:90px;background:linear-gradient(90deg,${[0, 0.25, 0.5, 0.75, 1].map(areaFill).join(',')})"></i>${strengthText(order[order.length - 1], opt.by)}`;
+    $('since').textContent = !order.length ? '' : opt.by === 'time' && order[0].hours != null ? `hours price spent there${ago} · ` : `× opens, highs, lows and closes that landed there${ago} · `;
+}
+
+async function get(query) {
+    const res = await fetch('/api/big_picture/SPX' + query);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+}
+
+function index(list) {
+    for (const b of list) {
+        byTime.set(b[0], b);
+        const d = dayOf(b), day = byDay.get(d) || [], i = day.findIndex(x => x[0] === b[0]);
+        if (i >= 0) day[i] = b; else day.push(b);
+        byDay.set(d, day);
+    }
+}
+
+// the candles of the size picked, all of them
+function setBars(fit) {
+    bars = opt.frame ? frameBars(sessions, opt.frame) : daily;
+    byTime = new Map(); byDay = new Map(); index(bars); hot = null; $('tip').style.display = 'none';
+    chart.applyOptions({ timeScale: { timeVisible: !!opt.frame, secondsVisible: false } });
+    series.setData(bars.map(candle));
+    draw.redraw(); showSpot(); showDay(bars[bars.length - 1]); note(); buttons();
+    $('msg').style.display = bars.length ? 'none' : 'flex';
+    if (!bars.length) $('msg').textContent = 'No candles saved yet.';
+    else if (fit) showRange();
+}
 
 async function load(first) {
-    const res = await fetch('/api/big_picture/SPX');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const j = await res.json();
-    bars = j.bars; areas = j.areas ? j.areas.areas : []; asof = j.areas ? j.areas.asof : null; hot = null;
-    series.setData(bars.map(candle));
-    draw.redraw(); showSpot(); showDay(bars[bars.length - 1]); note();
-    $('msg').style.display = bars.length ? 'none' : 'flex';
-    if (!bars.length) $('msg').textContent = 'No daily candles saved yet.';
-    else if (first) showRange(opt.range);
+    const [j, days] = await Promise.all([get(''), opt.frame || sessions ? get('?intraday=1') : null]);
+    daily = j.bars; areas = j.areas ? j.areas.areas : []; asof = j.areas ? j.areas.asof : null;
+    since = j.areas && j.areas.windows ? j.areas.windows.longest : null; legend();
+    if (days) sessions = days;
+    setBars(first);
+}
+
+// another candle size; the last one clicked wins when the first intraday load is still on its way
+async function setFrame(min) {
+    opt.frame = min; keep(); buttons();
+    if (!daily.length) return;                                           // still loading: it picks this up
+    if (min && !sessions) {
+        $('status').textContent = 'loading…';
+        try { const days = await get('?intraday=1'); sessions = sessions || days; }
+        catch (_) { $('status').textContent = 'the server isn\'t answering, trying again'; return; }
+        if (opt.frame !== min) return;
+    }
+    setBars(true);
+}
+
+// today so far, on the chart: its candles from the last one shown on
+function updateToday(j) {
+    if (j.bar && daily.length && j.bar[0] === daily[daily.length - 1][0]) daily[daily.length - 1] = j.bar;
+    if (j.steps && sessions) {
+        if (sessions.length && sessions[sessions.length - 1][0] === j.steps[0]) sessions[sessions.length - 1] = j.steps;
+        else sessions.push(j.steps);
+    }
+    if (!bars.length) return;
+    let news;
+    [bars, news] = mergeToday(bars, opt.frame ? (j.steps ? frameBars([j.steps], opt.frame) : []) : j.bar ? [j.bar] : []);
+    index(news);
+    news.forEach(b => series.update(candle(b)));
+    showSpot();
+    if (!onCandle) showDay(bars[bars.length - 1]);
 }
 
 let busy = false;
@@ -214,13 +371,11 @@ async function tick() {
     if (document.hidden || busy) return;
     busy = true;
     try {
-        if (!bars.length) { await load(true); return; }
-        const res = await fetch('/api/big_picture/SPX?last=1');
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const j = await res.json(), last = bars[bars.length - 1][0];
+        if (!bars.length || (opt.frame && !sessions)) { await load(true); return; }
+        const j = await get('?last=1');
         // another list of areas, or a new day's first candle: load it all again
-        if (j.asof !== asof || (j.bar && j.bar[0] > last)) await load(false);
-        else if (j.bar && j.bar[0] === last) { bars[bars.length - 1] = j.bar; series.update(candle(j.bar)); showSpot(); }
+        if (j.asof !== asof || (j.bar && j.bar[0] > daily[daily.length - 1][0])) await load(false);
+        else updateToday(j);
         note();
     } catch (_) {
         $('status').textContent = 'the server isn\'t answering, trying again';
@@ -231,10 +386,22 @@ async function tick() {
 $('ranges').addEventListener('click', e => {
     const b = e.target.closest('[data-range]');
     if (!b) return;
-    opt.range = +b.dataset.range; keep(); buttons();
-    if (bars.length) showRange(opt.range);
+    opt.ranges[opt.frame] = +b.dataset.range; keep(); buttons();
+    if (bars.length) showRange();
 });
+$('frames').addEventListener('click', e => { const b = e.target.closest('[data-frame]'); if (b) setFrame(+b.dataset.frame); });
+function showClock(c) {
+    clock = c; buttons(); showDay(bars[bars.length - 1]);
+    chart.applyOptions({ timeScale: { timeVisible: !!opt.frame } });      // draws the axis again
+    if (opt.frame && bars.length) { const r = chart.timeScale().getVisibleLogicalRange(); series.setData(bars.map(candle)); if (r) chart.timeScale().setVisibleLogicalRange(r); }
+}
+$('clock-btn').onclick = () => { const c = clock === 'et' ? 'pt' : 'et'; try { localStorage.setItem('clock', c); } catch (_) {} showClock(c); };
+window.addEventListener('storage', e => { if (e.key === 'clock' && readClock() !== clock) showClock(readClock()); });   // changed on the dashboard
 $('areas-btn').onclick = () => { opt.areas = !opt.areas; hot = null; keep(); buttons(); draw.redraw(); };
+$('by').addEventListener('click', e => {
+    const b = e.target.closest('[data-by]');
+    if (b) { opt.by = b.dataset.by; hot = null; keep(); buttons(); legend(); draw.redraw(); }
+});
 $('strong-btn').onclick = () => { opt.strong = !opt.strong; hot = null; keep(); buttons(); draw.redraw(); };
 
 function wirePin() {

@@ -50,6 +50,17 @@ def fetch(ticker: str, interval: str):
     return yf.Ticker(ticker).history(period=LIMITS[interval][0], interval=interval, auto_adjust=False)
 
 
+def log_rows(sym: str, interval: str, ticker: str, rows: list) -> None:
+    """Note in data/price_history_sources.jsonl which rows came from Yahoo."""
+    if not rows:
+        return
+    days = sorted({datetime.fromtimestamp(r['datetime'] / 1000, ph.ET).date().isoformat() for r in rows})
+    with open(sources_path(), 'a', encoding='utf-8') as f:
+        f.write(json.dumps({'saved': datetime.now(ph.ET).isoformat(timespec='seconds'), 'symbol': sym,
+                            'interval': interval, 'source': f'yahoo {ticker}',
+                            'rows': len(rows), 'days': days}) + '\n')
+
+
 def fill(symbols, dry_run: bool = False, fetch_fn=fetch, now_ms: int | None = None) -> dict:
     """{(symbol, interval): [rows added, or that would be]}."""
     out = {}
@@ -64,12 +75,7 @@ def fill(symbols, dry_run: bool = False, fetch_fn=fetch, now_ms: int | None = No
                 rows = [c for c in candles if c['datetime'] not in have]
             else:
                 rows = ph.append_new(sym, candles, interval)
-                if rows:
-                    days = sorted({datetime.fromtimestamp(r['datetime'] / 1000, ph.ET).date().isoformat() for r in rows})
-                    with open(sources_path(), 'a', encoding='utf-8') as f:
-                        f.write(json.dumps({'saved': datetime.now(ph.ET).isoformat(timespec='seconds'), 'symbol': sym,
-                                            'interval': interval, 'source': f'yahoo {YAHOO[sym]}',
-                                            'rows': len(rows), 'days': days}) + '\n')
+                log_rows(sym, interval, YAHOO[sym], rows)
             out[(sym, interval)] = rows
     return out
 

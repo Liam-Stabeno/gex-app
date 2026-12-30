@@ -57,8 +57,38 @@ def test_today_is_the_live_candle_so_far_and_never_cached(data):
     assert len(bp.daily("$SPX", live, MON)) == 3
 
 
+def quarter(day, h, m):
+    return int(datetime.combine(day, dtime(h, m), ph.ET).timestamp())
+
+
+def test_a_session_in_15_minute_candles(data):
+    """Friday's half day from its minutes: 14 quarter hours, the last closing at the 13:00 print
+    (555), nothing from before 9:30 or after the bell."""
+    day, first, steps = bp.intraday("$SPX", [], MON)[-1]
+    assert (day, first) == ("2026-11-27", quarter(FRI, 9, 30)) and [s[0] for s in steps] == list(range(14))
+    assert steps[0] == [0, 100, pytest.approx(102.4), 99, pytest.approx(101.4)]
+    assert steps[-1][4] == 555 and steps[-1][2] == 555 and max(s[2] for s in steps[:-1]) < 130
+
+
+def test_a_day_uses_the_bars_that_cover_more_of_it(data):
+    """Wednesday has no minutes, Friday's 5-min bars stop at 10:00: 5-min for one, 1-min for the
+    other."""
+    five = [minute(ms(d, 9, 30) + i * 300_000, base + i) for d, base, n in ((WED, 300, 78), (FRI, 9000, 6)) for i in range(n)]
+    ph.save_candles("$SPX", five, "5m")
+    wed, fri = bp.intraday("$SPX", [], MON)
+    assert wed[0] == "2026-11-25" and len(wed[2]) == 26 and wed[2][0] == [0, 300, 303, 299, 302]
+    assert len(fri[2]) == 14 and fri[2][0][1] == 100
+
+
+def test_today_in_15_minute_candles_is_live(data):
+    live = [minute(ms(MON, 9, 30) + i * 60_000, 200 + i) for i in range(17)]
+    assert bp.today_steps(live[:0], MON) is None and len(bp.intraday("$SPX", [], MON)) == 1
+    assert bp.intraday("$SPX", live, MON)[-1] == ["2026-11-30", quarter(MON, 9, 30), [[0, 200, 215, 199, 214], [1, 215, 217, 214, 216]]]
+    assert len(bp.intraday("$SPX", live, MON)) == 2
+
+
 def areas_file(d, day, symbol="SPX", n=1):
-    areas = [{"low": 1, "high": 9, "group": "kept", "days_60": 1, "days_year": 2, "prices": []}] * n
+    areas = [{"low": 1, "high": 9, "group": "near", "days_60": 1, "days_year": 2, "prices": []}] * n
     (d / f"lineup_areas_{day}.json").write_text(json.dumps({"asof": day, "symbol": symbol, "areas": areas}), encoding="utf-8")
 
 
@@ -86,6 +116,10 @@ def test_the_routes(data, monkeypatch):
     full, last = web.get("/api/big_picture/SPX").get_json(), web.get("/api/big_picture/SPX?last=1").get_json()
     assert full["areas"]["asof"] == last["asof"] == "2026-11-27" and full["bars"][0][0] == "2026-11-25"
     assert last["bar"] == ([now.isoformat(), 200, 201, 199, 200] if live else None)
+    steps = [now.isoformat(), quarter(now, 9, 30), [[0, 200, 201, 199, 200]]] if live else None
+    assert last["steps"] == steps
+    days = web.get("/api/big_picture/SPX?intraday=1").get_json()
+    assert days[0][0] == "2026-11-27" and (not live or days[-1] == steps)
     assert web.get("/api/big_picture/QQQ").status_code == 404
     assert b"BIG PICTURE" in web.get("/big_picture").data
 

@@ -136,16 +136,21 @@ def register(app):
     @app.route('/api/big_picture/<symbol>')
     def api_big_picture(symbol):
         """Every session's [date, open, high, low, close] and the newest saved areas; with
-        ?last=1 only today's candle so far and the areas' date (the page asks every 5 s)."""
+        ?intraday=1 the sessions in 15-minute candles instead; with ?last=1 only today so far,
+        both ways, and the areas' date (the page asks every 5 s)."""
         import big_picture
         symbol = symbol.upper().replace('$', '')
         if symbol != 'SPX':
             return jsonify({'error': 'SPX only'}), 404
         with _cache_lock:
             minutes = list(_candle_cache.get('$SPX', []))
-        today, areas = datetime.now(ET).date(), big_picture.latest_areas(symbol)
+        today = datetime.now(ET).date()
+        if request.args.get('intraday'):
+            return jsonify(big_picture.intraday('$SPX', minutes, today))
+        areas = big_picture.latest_areas(symbol)
         if request.args.get('last'):
-            return jsonify({'bar': big_picture.today_bar(minutes, today), 'asof': areas and areas['asof']})
+            return jsonify({'bar': big_picture.today_bar(minutes, today), 'steps': big_picture.today_steps(minutes, today),
+                            'asof': areas and areas['asof']})
         return jsonify({'bars': big_picture.daily('$SPX', minutes, today), 'areas': areas})
 
     @app.route('/api/strike_flow/<symbol>')
