@@ -202,6 +202,11 @@
         .zone-bar .tf-btn { padding: 1px 7px; }
         .price-panel.replaying { border-color: #ffb300; }
         .price-panel.replaying .chart-title { color: #ffb300; }
+        #replay-wrap, #replay-clock { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        #replay-clock[hidden] { display: none; }
+        #replay-slider { width: 190px; accent-color: #ffb300; }
+        #replay-time { color: #ffb300; font-weight: bold; min-width: 62px; }
+        #replay-play { min-width: 66px; }
         .zone-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; }
         .red-day { color: #ff4d5e !important; font-weight: bold; }
         .tf-btn.red-zone { border-color: #ff4d5e66; color: #ff8a95; }
@@ -1095,8 +1100,23 @@
                     </div>
                 </div>
                 ${symbol === 'SPX' ? `<div class="zone-bar" id="zone-bar-${symbol}">
-                    <span id="replay-wrap" title="Load a past day: candles, level trails, heatmap, gamma levels, ES volume and flow markers as saved that day">
-                        REPLAY <select id="replay-date" class="rp-select" style="font-size:0.62rem;padding:1px 4px"><option value="">LIVE</option></select>
+                    <span id="replay-wrap">
+                        <span title="Play a past day forward, a minute at a time: candles, heatmap, levels, /ES volume and flow arrows as they stood at each minute, nothing from later">REPLAY</span>
+                        <select id="replay-date" class="rp-select" style="font-size:0.62rem;padding:1px 4px"><option value="">LIVE</option></select>
+                        <span id="replay-note" style="color:#ffb300"></span>
+                        <span id="replay-clock" hidden>
+                            <button class="tf-btn" data-replay="open" title="Back to the open">|‹</button>
+                            <button class="tf-btn" data-replay="back" title="Back one minute">‹ 1m</button>
+                            <button class="tf-btn" data-replay="play" id="replay-play" title="Play / pause">▶ Play</button>
+                            <button class="tf-btn" data-replay="next" title="Forward one minute">1m ›</button>
+                            <select id="replay-speed" class="rp-select" style="font-size:0.62rem;padding:1px 4px" title="How fast it plays">
+                                <option value="5000">1 min / 5 s</option><option value="1000">1 min / s</option>
+                                <option value="333">3 min / s</option><option value="100">10 min / s</option>
+                            </select>
+                            <input type="range" id="replay-slider" step="60" title="Drag to any minute of the day">
+                            <span id="replay-time" title="The chart shows only what was known at this time"></span>
+                            <button class="tf-btn" data-replay="whole" title="Show the whole day at once">Whole day</button>
+                        </span>
                     </span>
                     <span>GAMMA ZONES</span>
                     <span id="zone-mode-btns" style="display:contents"><!-- soonest first; red days slot in by date -->
@@ -1118,6 +1138,23 @@
                     <span title="The heavy strikes on each side of price for a big move: up to 4 a side within 250 pts, each at least half the biggest. Green: price stalls there. Red: price speeds up. Size on the price axis.">KEY STRIKES</span>
                     <button class="tf-btn" data-keystrikes="on">On</button>
                     <button class="tf-btn" data-keystrikes="off">Off</button>
+                    <span title="The arrows on the candles. Each button switches its own on or off.">ARROWS</span>
+                    <button class="tf-btn" data-arrows="flow" title="Flow arrows: one per big options trade, the way it leans. Green up = calls bought or puts sold, red down = puts bought or calls sold, faded = side not certain.">Flow</button>
+                    <button class="tf-btn" data-arrows="burst" title="Burst arrows, in gold: 5 minutes of 0DTE buying or selling at 2.5x today's normal or more. Experimental: price has usually moved already.">Bursts</button>
+                    <span title="Saty Mahajan's indicators (satyland.com), at their default settings. In our test on SPX and SPY none of them said which way price goes next: for reading the chart, not signals.">SATY</span>
+                    <button class="tf-btn" data-saty="ribbon" title="Pivot Ribbon: averages of the last 8, 13, 21, 48 and 200 candles. Green / red cloud: 8 against 21. Blue / orange cloud: 13 against 48. Thin line: 200. White arrow: 13 crossed 48.">Ribbon</button>
+                    <button class="tf-btn" data-saty="candles" title="Candle colours: green up and red down on their own side of the 48 average, blue = down candle above it, orange = up candle below it, gray = compression (a quiet stretch)">Candles</button>
+                    <button class="tf-btn" data-saty="atr" title="ATR Levels: lines at 23.6%, 38.2%, 50%, 61.8%, 78.6% and 100% of a normal day's move (the 14-day ATR) either side of the previous close. ATR MODE measures them on weeks, months, quarters or years instead">ATR levels</button>
+                    <button class="tf-btn" data-saty="phase" title="Phase Oscillator, the pane under the /ES volume: how far price is stretched from its 21 average. Gray = compression, yellow dot = coming back from an extreme.">Phase</button>
+                    <span title="ATR levels past 100%: 123.6%, 138.2%, 150%, 161.8%, 178.6%, 200%, 223.6%, 261.8% and 300% of the ATR. They show when the chart's price axis reaches that far.">EXTENSIONS</span>
+                    <button class="tf-btn" data-atrext="on">On</button>
+                    <button class="tf-btn" data-atrext="off">Off</button>
+                    <span title="What the ATR levels are measured on: the close and 14-period ATR of the last finished day, week, month, quarter or year. For 0DTE, Day.">ATR MODE</span>
+                    <button class="tf-btn" data-atrmode="D" title="Daily candles: from yesterday's close">Day</button>
+                    <button class="tf-btn" data-atrmode="W" title="Weekly candles: from last week's close">Multiday</button>
+                    <button class="tf-btn" data-atrmode="M" title="Monthly candles: from last month's close">Swing</button>
+                    <button class="tf-btn" data-atrmode="Q" title="Quarterly candles: from last quarter's close">Position</button>
+                    <button class="tf-btn" data-atrmode="Y" title="Yearly candles: from last year's close">Long-term</button>
                     <span id="zone-regime-top" style="display:contents"></span>
                     <span style="margin-left:auto;color:#8a8a9c">double-click: full screen · shift+drag: measure · drag corner: resize</span>
                 </div>
@@ -1139,11 +1176,11 @@
                     <span title="The 3 biggest strikes in each snapshot, by rank, for as long as they stay in the top 3."><span class="zone-swatch" style="background:linear-gradient(90deg, #ffd700 33%, #c9ccd6 33% 66%, #cd7f32 66%)"></span> walls: 3 strongest strikes, gold / silver / bronze (Medals)</span>
                     <span title="Strikes with almost no gamma (under 5% of the day's biggest) in the latest snapshot, drawn from there to the right edge. Nothing slows price there, so it tends to move through quickly. Listed as 'Air' in the levels bar."><span class="zone-swatch" style="background:repeating-linear-gradient(135deg, rgba(200,200,220,0.55) 0 1px, transparent 1px 4px);border:1px solid #333"></span> hatched: air pocket, price moves through fast</span>
                 </div>
-                <div class="zone-bar" title="ES futures volume per bar, aligned to the SPX candles. Buy/sell split by the tick rule from the live stream (uptick = buy, downtick = sell). Faded bars are estimated from where the candle closed in its range (no tick data for them).">
-                    <span>ES VOLUME (bottom pane)</span>
+                <div class="zone-bar" title="ES futures volume per bar, aligned to the SPX candles, shared by where each /ES candle closed in its range (Volume Stack): closed at its high = all buy, at its low = all sell. The bigger side is on top; the boxes show the current candle's shares. An estimate from price, not a count of who bought and sold.">
+                    <span>ES VOLUME (under the candles)</span>
                     <span><span class="zone-swatch" style="background:#00e676"></span> buy</span>
                     <span><span class="zone-swatch" style="background:#ff5252"></span> sell</span>
-                    <span style="color:#8a8a9c">darker = estimated (no tick data)</span>
+                    <span style="color:#8a8a9c">estimated from where each candle closed, not real buyers and sellers</span>
                 </div>
                 <div class="zone-bar" id="gamma-levels-${symbol}" title="From the latest 5-min GEX snapshot. Brakes = GEX at the current price vs today's biggest wall.">—</div>
                 </div>` : ''}
@@ -1169,6 +1206,7 @@
                 else expandPrice(symbol);
             });
             div.querySelector('#replay-date')?.addEventListener('change', e => setReplayDate(e.target.value));
+            wireReplayClock(div);
             div.querySelector('#replay-wrap')?.addEventListener('dblclick', e => e.stopPropagation());
             div.querySelectorAll('[data-zone]').forEach(btn => btn.addEventListener('click', e => {
                 e.stopPropagation();
@@ -1182,6 +1220,16 @@
                 btn.classList.toggle('active', btn.dataset.walls === _wallStyle);
                 btn.addEventListener('click', e => { e.stopPropagation(); setWallStyle(btn.dataset.walls); });
             });
+            div.querySelectorAll('[data-arrows]').forEach(btn => {
+                btn.classList.toggle('active', _arrowsOn[btn.dataset.arrows]);
+                btn.addEventListener('click', e => { e.stopPropagation(); setArrows(btn.dataset.arrows, !_arrowsOn[btn.dataset.arrows]); });
+            });
+            satyButtons(div);
+            for (const [sel, change] of [['[data-saty]', d => ({ [d.saty]: !_satyOn[d.saty] })],
+                                         ['[data-atrext]', d => ({ ext: d.atrext === 'on', atr: true })],
+                                         ['[data-atrmode]', d => ({ mode: d.atrmode, atr: true })]])
+                div.querySelectorAll(sel).forEach(btn =>
+                    btn.addEventListener('click', e => { e.stopPropagation(); setSaty(change(btn.dataset)); }));
             div.querySelectorAll('[data-keystrikes]').forEach(btn => {
                 btn.classList.toggle('active', btn.dataset.keystrikes === _keyStyle);
                 btn.addEventListener('click', e => { e.stopPropagation(); setKeyStyle(btn.dataset.keystrikes); });
@@ -1222,7 +1270,7 @@
         // onto more lines): the panel grows by what they take, instead of the candles shrinking
         // (to ~130 px with both on). Dragging the corner sizes it yourself from then on; full
         // screen fills the window as before.
-        const PRICE_CHART_PX = 440;
+        const PRICE_CHART_PX = 540;
         function fitPricePanel(div, chartBox) {
             if (!chartBox || !window.ResizeObserver) return;
             const fit = () => {
@@ -1422,7 +1470,7 @@
         let _levelHistory = [];   // [{time, spot, flip_level, put_wall, call_wall, pin, pin_enhanced}]
 
         function rebuildTrails(symbol) {
-            if (!_levelHistory.length) return;
+            if (!_levelHistory.length && !_replayDate) return;      // a replay clears the last day's
             const bucket = (selectedTF[symbol] || 1) * 60;
             // ES: shift SPX levels by the ES–SPX basis at that moment (ES 1-min close − SPX spot)
             let esClose = null, basisNow = 0;
@@ -1451,9 +1499,12 @@
 
         async function fetchLevelHistory() {
             try {
-                const res = await fetch('/api/gex_levels/SPX' + replayQ('?'));
+                if (_replayDate) return;               // the replay has its day already
+                const res = await fetch('/api/gex_levels/SPX');
                 if (!res.ok) return;
-                _levelHistory = await res.json();
+                const rows = await res.json();
+                if (_replayDate) return;
+                _levelHistory = rows;
                 rebuildTrails('SPX');
             } catch (e) { console.warn('[trail history]', e); }
         }
@@ -1963,9 +2014,9 @@
         // (the server sends the last two sessions; a replay is one day).
         const OLDER_MAX = 8, OLDER_EDGE = -3;     // logical bars left of the first candle
         let _olderDays = [], _olderBusy = false, _olderNone = false;
-        let _esOlderCandles = [], _esOlderSplit = {};
+        let _esOlderCandles = [];
         function resetOlderDays() {
-            _olderDays = []; _olderNone = false; _esOlderCandles = []; _esOlderSplit = {};
+            _olderDays = []; _olderNone = false; _esOlderCandles = [];
         }
         async function loadOlderDay() {
             if (_olderBusy || _olderNone || _replayDate || _olderDays.length >= OLDER_MAX || !rawCandles.SPX?.length) return;
@@ -1975,9 +2026,9 @@
                 const first = etDate(new Date(rawCandles.SPX[0].time * 1000));
                 const days = await fetch('/api/history_days').then(r => (r.ok ? r.json() : [])).catch(() => []);
                 for (const date of days.map(d => d.date).filter(d => d < first).slice(0, 5)) {   // newest first
-                    const [c, h, es, sp] = await Promise.all(
+                    const [c, h, es] = await Promise.all(
                         [`/api/price/SPX?date=${date}`, `/api/gex_heatmap/SPX?date=${date}`,
-                         `/api/price/ES?date=${date}`, `/api/volume_split/ES?date=${date}`]
+                         `/api/price/ES?date=${date}`]
                             .map(u => fetch(u).then(r => (r.ok ? r.json() : null)).catch(() => null)));
                     if (_replayDate) return;
                     if (!c?.length) continue;                       // no candles saved that day
@@ -1988,7 +2039,6 @@
                     const added = e.candleSeries.data().length - before;
                     if (range && added > 0) ts.setVisibleLogicalRange({ from: range.from + added, to: range.to + added });
                     if (es?.length) _esOlderCandles = [...es, ..._esOlderCandles];
-                    Object.assign(_esOlderSplit, sp || {});
                     drawEsVolume();
                     if (h?.times?.length) { addPastHeatmap(h); showHeatmap(); }
                     _olderDays.push(date);
@@ -2006,20 +2056,56 @@
 
         async function fetchHeatmap() {
             _heatmapAt = Date.now();
+            if (_replayDate) return;                   // the replay has its day already
             try {
-                const res = await fetch('/api/gex_heatmap/SPX' + replayQ('?'));
+                const res = await fetch('/api/gex_heatmap/SPX');
                 if (!res.ok) return;
-                _heatmapDay = await res.json();
+                const day = await res.json();
+                if (_replayDate) return;
+                _heatmapDay = day;
                 showHeatmap();
-                if (!_replayDate && _heatmapPastFor !== etDate()) loadPastHeatmaps();   // not awaited: today shows first
+                if (_heatmapPastFor !== etDate()) loadPastHeatmaps();   // not awaited: today shows first
             } catch (e) { console.warn('[gamma zones]', e); }
         }
 
         // ── Replay a past day on the SPX chart ────────────────────────────────
-        // Everything the chart shows is saved per day; picking a date reloads it
-        // and pauses live drawing on this chart. LIVE returns to today.
+        // Everything the chart shows is saved per day. Picking a date loads that day and
+        // pauses live drawing on this chart; the replay clock then plays it a minute at a
+        // time, or shows it whole. LIVE returns to today.
         let _replayDate = null;
-        const replayQ = sep => _replayDate ? `${sep}date=${_replayDate}` : '';
+
+        // ── REPLAY CUT START (node tests/replay_cut.test.js loads this block) ──
+        // The day as it stood at one moment, `at` (epoch s; null = the whole day). Every layer
+        // is cut here, from the day's full data, before anything is drawn: nothing later can
+        // reach the chart.
+        const REPLAY_BAND = 250;    // the heatmap's strikes go this far past the spot range (gex_stats.load_heatmap)
+        // 1-min candles that had closed: a running one's high, low and close weren't known yet
+        const closedBy = (bars, at) => at == null ? bars : bars.filter(b => b.time + 60 <= at);
+        // rows stamped when they were saved or seen (levels, flow alerts, bursts)
+        const seenBy = (rows, at) => at == null ? rows : rows.filter(r => r.time <= at);
+        // the heatmap's snapshots so far, with the strikes in reach of the prices so far: the
+        // medals and brightness go by the biggest strike in it
+        function heatmapBy(h, at) {
+            if (at == null) return h;
+            const n = h.times.filter(t => t <= at).length, spots = h.spots.slice(0, n);
+            const seen = spots.filter(Boolean), lo = Math.min(...seen) - REPLAY_BAND, hi = Math.max(...seen) + REPLAY_BAND;
+            const from = h.strikes.filter(k => k < lo).length, to = h.strikes.filter(k => k <= hi).length;
+            const out = { ...h, times: h.times.slice(0, n), spots, strikes: h.strikes.slice(from, to) };
+            if (h.rebuilt) out.rebuilt = h.rebuilt.slice(0, n);
+            for (const mode of Object.keys(h).filter(k => ['all', 'odte', 'week', 'full'].includes(k) || k.startsWith('x:')))
+                out[mode] = h[mode].slice(0, n).map(col => col.slice(from, to));
+            if (h.full_from > at) out.full = [];       // its later expirations hadn't been read yet
+            return out;
+        }
+        // the gamma levels at the latest snapshot so far, with their trail, as /api/gamma_levels
+        // sends them for the live chart. steps: one entry per snapshot (its steps=1)
+        function gammaLevelsBy(steps, at) {
+            const past = seenBy(steps, at), k = lv => (lv ? lv.strike : null);
+            if (!past.length) return null;
+            return { ...past[past.length - 1], history: past.map(s => ({ time: s.time, support: k(s.support),
+                resistance: k(s.resistance), trapdoor: k(s.trapdoor), squeeze: k(s.squeeze) })) };
+        }
+        // ── REPLAY CUT END ──
 
         async function loadReplayDays() {
             const sel = document.getElementById('replay-date');
@@ -2027,83 +2113,596 @@
             try {
                 const res = await fetch('/api/history_days');
                 const days = res.ok ? await res.json() : [];
-                const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
-                sel.innerHTML = '<option value="">LIVE</option>' + days.filter(d => d.date !== today).map(d => {
-                    const has = [d.heatmap && 'heatmap', d.es_split && 'ES split', d.flow && 'flow'].filter(Boolean).join(', ');
+                // today joins once its session is over; a weekend's files (futures) have no SPX candles
+                const over = new Date().toLocaleTimeString('en-GB', { timeZone: 'America/New_York' }) >= '16:01';
+                const open = d => ![0, 6].includes(new Date(d + 'T12:00Z').getUTCDay());
+                sel.innerHTML = '<option value="">LIVE</option>' + days.filter(d => open(d.date) && (over || d.date !== etDate())).map(d => {
+                    const has = [d.heatmap && 'heatmap', d.flow && 'flow'].filter(Boolean).join(', ');
                     return `<option value="${d.date}">${d.date}${has ? ' · ' + has : ''}</option>`;
                 }).join('');
                 sel.value = _replayDate || '';
             } catch (_) {}
         }
 
+        let _replayDay = null;      // the loaded day, whole: {candles, es, levels, heat, flows, bursts, steps: {view: [...]}, first, last}
+        let _replayAt = null;       // the replay clock (epoch s); null = the whole day (or live)
+        let _replayTimer = null, _replayLoad = 0;
+        let _replayMs = 1000, _replayWhole = false;     // ms a minute takes to play; open days whole
+        try {
+            _replayMs = +localStorage.getItem('replayMs') || 1000;
+            _replayWhole = localStorage.getItem('replayWhole') === '1';
+        } catch (_) {}
+        const replayMode = () => _zoneMode === 'off' ? 'all' : _zoneMode;
+        const replayLevels = day => gammaLevelsBy((_heatmapDay[replayMode()] || []).length ? day.steps[replayMode()] || [] : [], _replayAt);
+        const getJson = (url, none) => fetch(url).then(r => (r.ok ? r.json() : none)).then(x => x ?? none).catch(() => none);
+
         async function setReplayDate(date) {
+            const load = ++_replayLoad;               // a later pick wins
+            replayPlay(false);
             _replayDate = date || null;
-            const panel = document.getElementById('price-div-SPX');
-            panel?.classList.toggle('replaying', !!_replayDate);
+            _replayDay = null;
+            _replayAt = null;
+            document.getElementById('price-div-SPX')?.classList.toggle('replaying', !!_replayDate);
             document.querySelector('#price-div-SPX .chart-title').textContent = _replayDate ? `PRICE · REPLAY ${_replayDate}` : 'PRICE';
+            const note = document.getElementById('replay-note');
+            note.textContent = _replayDate ? 'loading…' : '';
+            showReplayClock();
+            if (_replayDate) {
+                const q = '?date=' + _replayDate;
+                const [candles, es, levels, flows, bursts, heat] = await Promise.all([
+                    ...['price/SPX', 'price/ES', 'gex_levels/SPX', 'flow_alerts', 'flow_bursts'].map(u => getJson(`/api/${u}${q}`, [])),
+                    getJson('/api/gex_heatmap/SPX' + q, { times: [], spots: [], strikes: [], all: [], odte: [], week: [], full: [] })]);
+                if (load !== _replayLoad) return;
+                if (!candles.length) {                // nothing to play: back to live, saying why
+                    setReplayDate('');
+                    note.textContent = `no candles saved for ${date}`;
+                    document.getElementById('replay-date').value = '';
+                    return;
+                }
+                const day = { candles, es, levels, flows, bursts, heat, steps: {},
+                              first: candles[0].time + 60, last: candles[candles.length - 1].time + 60 };
+                await loadReplaySteps(day);
+                if (load !== _replayLoad) return;
+                _replayDay = day;
+                note.textContent = '';
+                resetOlderDays();
+                priceCharts.SPX?.chart.priceScale('right').applyOptions({ autoScale: true });
+                _replayAt = _replayWhole ? null : day.first;
+                drawReplay();
+                fitReplay();
+                return;
+            }
             rawCandles.SPX = [];                      // don't merge one day's candles into another
             resetOlderDays();
-            const flows = await fetch('/api/flow_alerts' + replayQ('?')).then(r => r.ok ? r.json() : []).catch(() => []);
+            const flows = await getJson('/api/flow_alerts', []);
+            if (load !== _replayLoad) return;
             _flowMarkers.length = 0;
             flows.forEach(a => _flowMarkers.push(a));
             _flowBursts = [];
             loadFlowBursts();
             await fetchPrice('SPX');
             await Promise.all([fetchLevelHistory(), fetchHeatmap(), fetchGammaLevels(), fetchEsVolume()]);
+            if (load !== _replayLoad) return;
             applyFlowMarkers();
+            renderRegimeChip(true);
             priceCharts.SPX?.chart.timeScale().fitContent();
         }
 
+        // the gamma levels at each snapshot, in the view picked (0DTE, Week, All...): once per view
+        async function loadReplaySteps(day) {
+            const mode = replayMode();
+            if (day.steps[mode]) return;
+            const steps = await getJson(`/api/gamma_levels/SPX?steps=1&mode=${mode}&date=${_replayDate}`, []);
+            day.steps[mode] = Array.isArray(steps) ? steps : [];
+        }
+
+        // Every layer from the day's data as cut at the clock. The view stays where it is; once
+        // the newest candle reaches the right edge the chart moves along with it.
+        function drawReplay() {
+            const day = _replayDay, at = _replayAt;
+            if (!day) return;
+            rawCandles.SPX = closedBy(day.candles, at);
+            _esCandles = closedBy(day.es, at);
+            _levelHistory = seenBy(day.levels, at);
+            _heatmapDay = heatmapBy(day.heat, at);
+            _flowBursts = seenBy(day.bursts, at);
+            _flowMarkers.length = 0;
+            seenBy(day.flows, at).forEach(a => _flowMarkers.push(a));
+            const e = priceCharts.SPX;
+            if (!e) { renderPriceChart('SPX', rawCandles.SPX); return; }
+            const view = _replayView || e.chart.timeScale().getVisibleLogicalRange(), had = e.candleSeries.data().length;
+            const bars = aggregateCandles(rawCandles.SPX, selectedTF.SPX || 1);
+            e.candleSeries.setData(bars);
+            e.volumeSeries.setData(bars.map(b => volBar(b, 0.25)));
+            document.getElementById('price-spot-SPX').textContent = rawCandles.SPX[rawCandles.SPX.length - 1].close.toFixed(2);
+            applyFlowMarkers();
+            drawSaty();                               // the candles' colours too
+            rebuildTrails('SPX');
+            drawEsVolume();
+            showHeatmap();
+            showGammaLevels(replayLevels(day));
+            renderRegimeChip();
+            if (view) {
+                const room = Math.min(e.chart.timeScale().options().rightOffset, (view.to - view.from) / 4);
+                const over = had - 1 <= view.to ? Math.max(0, bars.length - 1 + room - view.to) : 0;
+                setReplayView({ from: view.from + over, to: view.to + over });
+            }
+            showReplayClock();
+        }
+        // the chart takes a new view at its next repaint and moves by itself for a new candle until
+        // then: the view asked for counts, not the chart's, when steps come faster than repaints
+        let _replayView = null;
+        function setReplayView(range) {
+            _replayView = range;
+            priceCharts.SPX.chart.timeScale().setVisibleLogicalRange(range);
+            requestAnimationFrame(() => { if (_replayView === range) _replayView = null; });
+        }
+        // the whole session's width, so the day fills in from left to right
+        function fitReplay() {
+            if (!priceCharts.SPX || !_replayDay) return;
+            const n = aggregateCandles(_replayDay.candles, selectedTF.SPX || 1).length;
+            setReplayView({ from: -0.5, to: n - 1 + priceCharts.SPX.chart.timeScale().options().rightOffset });
+        }
+
+        function setReplayAt(at) {
+            if (!_replayDay) return;
+            _replayAt = at == null ? null : Math.min(_replayDay.last, Math.max(_replayDay.first, at));
+            _replayWhole = at == null;                // days open the way the last one was watched
+            try { localStorage.setItem('replayWhole', _replayWhole ? '1' : ''); } catch (_) {}
+            drawReplay();
+        }
+        function replayPlay(on) {
+            clearTimeout(_replayTimer);
+            _replayTimer = null;
+            if (on && _replayDay) {
+                if (_replayAt == null || _replayAt >= _replayDay.last) setReplayAt(_replayDay.first);
+                const wait = t0 => setTimeout(tick, Math.max(0, _replayMs - (performance.now() - t0)));
+                const tick = () => {
+                    const t0 = performance.now();
+                    setReplayAt(_replayAt + 60);
+                    if (_replayAt >= _replayDay.last) replayPlay(false);
+                    else _replayTimer = wait(t0);
+                };
+                _replayTimer = wait(performance.now());
+            }
+            showReplayClock();
+        }
+        function showReplayClock() {
+            const box = document.getElementById('replay-clock'), day = _replayDay;
+            if (!box) return;
+            box.hidden = !day;
+            if (!day) return;
+            const slider = document.getElementById('replay-slider');
+            slider.min = day.first; slider.max = day.last;
+            slider.value = _replayAt ?? day.last;
+            document.getElementById('replay-time').textContent = _replayAt == null ? '' : `${fmtClock(_replayAt * 1000)} ${clockTag()}`;
+            const play = document.getElementById('replay-play');
+            play.textContent = _replayTimer ? '❚❚ Pause' : '▶ Play';
+            play.classList.toggle('active', !!_replayTimer);
+            box.querySelector('[data-replay="whole"]').classList.toggle('active', _replayAt == null);
+        }
+        function wireReplayClock(div) {
+            const speed = div.querySelector('#replay-speed'), slider = div.querySelector('#replay-slider');
+            if (!speed) return;
+            speed.value = _replayMs;
+            if (!speed.value) speed.value = _replayMs = 1000;
+            speed.addEventListener('change', () => {
+                _replayMs = +speed.value;
+                try { localStorage.setItem('replayMs', _replayMs); } catch (_) {}
+                if (_replayTimer) replayPlay(true);
+            });
+            slider.addEventListener('input', () => setReplayAt(+slider.value));
+            div.querySelectorAll('[data-replay]').forEach(b => b.addEventListener('click', e => {
+                e.stopPropagation();
+                const does = b.dataset.replay, day = _replayDay;
+                if (!day) return;
+                if (does === 'play') { replayPlay(!_replayTimer); return; }
+                replayPlay(false);
+                if (does === 'whole') { setReplayAt(null); fitReplay(); }
+                else if (does === 'open') { setReplayAt(day.first); fitReplay(); }
+                else setReplayAt((_replayAt ?? day.last) + (does === 'back' ? -60 : 60));
+            }));
+        }
+
+        // ── SATY START (node tests/saty.test.js loads this block) ──
+        // Pivot Ribbon, ATR Levels, Volume Stack and Phase Oscillator on the SPX chart: our own
+        // code for the formulas of Saty Mahajan's free indicators (satyland.com), at their
+        // default settings. Tested 12/29/2026 on SPX and SPY: none of them says which way price
+        // goes next, so they are for reading the chart, not signals.
+        const SATY = { green: 'rgb(0,255,30)', red: 'rgb(255,0,0)', blue: 'rgb(0,185,255)', orange: 'rgb(255,150,0)',
+                       yellow: 'rgb(255,255,0)', white: 'rgb(255,255,255)', light: 'rgb(200,200,200)',
+                       gray: 'rgb(150,150,150)', dark: 'rgb(100,100,100)', aqua: 'rgb(0,188,212)' };
+        const SATY_CLOUD = { up: 'rgba(76,175,80,0.4)', down: 'rgba(255,82,82,0.4)',            // 8 / 21
+                             slowUp: 'rgba(0,188,212,0.4)', slowDown: 'rgba(255,152,0,0.4)' };  // 13 / 48
+
+        // A running average started from the plain average of the first n values (null until
+        // then), as TradingView does. alpha 2/(n+1): exponential; 1/n: Wilder's.
+        function satySmooth(src, n, alpha) {
+            let sum = 0, seen = 0, v = null;
+            return src.map(x => {
+                if (x == null) return v;
+                if (v == null) { sum += x; if (++seen === n) v = sum / n; }
+                else v += alpha * (x - v);
+                return v;
+            });
+        }
+        const satyEma = (src, n) => satySmooth(src, n, 2 / (n + 1));
+
+        // bars: [{time, high, low, close, after}], oldest first -> one row per bar. after: past the
+        // day's close (the 16:00 minute): not in the averages, it repeats the row before it.
+        function satyCalc(bars) {
+            const real = bars.filter(b => !b.after), close = real.map(b => b.close);
+            const tr = real.map((b, i) => i ? Math.max(b.high - b.low, Math.abs(b.high - close[i - 1]), Math.abs(b.low - close[i - 1]))
+                                            : b.high - b.low);
+            const [e8, e13, e21, e34, e48, e200] = [8, 13, 21, 34, 48, 200].map(n => satyEma(close, n));
+            const atr = satySmooth(tr, 14, 1 / 14);
+            const sd = close.map((_, i) => {
+                if (i < 20) return null;
+                const w = close.slice(i - 20, i + 1), m = w.reduce((a, b) => a + b, 0) / 21;
+                return Math.sqrt(w.reduce((a, b) => a + (b - m) ** 2, 0) / 21);
+            });
+            const osc = satyEma(close.map((c, i) => (e21[i] == null || !(atr[i] > 0) ? null : 100 * (c - e21[i]) / (3 * atr[i]))), 3);
+            let prevGap = null;
+            const rows = real.map((b, i) => {
+                // compression: the 2-deviation band is inside 2 ATR, and not widening past 1.854 ATR
+                const gap = sd[i] == null || atr[i] == null ? null : 2 * sd[i] - 2 * atr[i];
+                const widening = gap != null && prevGap != null && prevGap <= gap && 2 * sd[i] - 1.854 * atr[i] > 0;
+                prevGap = gap;
+                const up = e48[i] == null ? null : e13[i] >= e48[i], was = i && e48[i - 1] != null ? e13[i - 1] >= e48[i - 1] : null;
+                const p = i ? osc[i - 1] : null, o = osc[i], out = z => p != null && p >= z && o < z, back = z => p != null && p <= -z && o > -z;
+                return { time: b.time, e8: e8[i], e13: e13[i], e21: e21[i], e34: e34[i], e48: e48[i], e200: e200[i], osc: o,
+                         comp: gap != null && !widening && gap <= 0,
+                         arrow: up == null || was == null || up === was ? 0 : up ? 1 : -1,
+                         dot: out(61.8) || out(100) ? p + 30 : back(61.8) || back(100) ? p - 30 : null };
+            });
+            let k = -1;
+            return bars.map(b => (b.after ? { ...(rows[k] || {}), time: b.time, arrow: 0, dot: null } : rows[++k]));
+        }
+
+        // a candle's colour: green up / red down on their own side of the 48 average, blue = down
+        // above it, orange = up below it, light / dark gray = compression
+        function satyCandle(b, r) {
+            if (!r || r.e48 == null) return {};
+            const up = b.close > b.open, down = b.close < b.open, above = b.close >= r.e48;
+            const c = r.comp && up ? SATY.light : r.comp && down ? SATY.gray
+                    : up ? (above ? SATY.green : SATY.orange) : down ? (above ? SATY.blue : SATY.red) : SATY.gray;
+            return { color: c, wickColor: c };
+        }
+
+        // Volume Stack: a candle's volume shared by where it closed in its range. An estimate
+        // from price, not who bought and sold.
+        function volumeStack(c) {
+            const range = c.high - c.low, f = range > 0 ? (c.close - c.low) / range : 0.5;
+            return { buy: c.volume * f, sell: c.volume * (1 - f) };
+        }
+        const stackBadges = s => {
+            const all = s.buy + s.sell;
+            if (!(all > 0)) return [];
+            const cell = (v, bg) => ({ text: `${(100 * v / all).toFixed(1)}%`, bg });
+            const b = cell(s.buy, '#4caf50'), a = cell(s.sell, '#ff5252');
+            return [s.buy >= s.sell ? [b, a] : [a, b]];
+        };
+
+        // the ATR levels of one day: [name, price, colour] from its previous close and ATR.
+        // ext: the extensions past 100% too, out to 300%
+        const SATY_FIBS = [[0.236, null], [0.382, SATY.dark], [0.5, SATY.dark], [0.618, SATY.light], [0.786, SATY.dark], [1, SATY.white]];
+        const SATY_EXT = [[1.236, SATY.light], [1.382, SATY.dark], [1.5, SATY.dark], [1.618, SATY.light], [1.786, SATY.dark],
+                          [2, SATY.white], [2.236, SATY.light], [2.618, SATY.light], [3, SATY.white]];
+        // the period the levels are measured on: the close and ATR of the last finished one
+        const ATR_MODES = { D: 'Day', W: 'Multiday', M: 'Swing', Q: 'Position', Y: 'Long-term' };
+        function satyLevels(d, ext) {
+            return [['PREV CLOSE', d.close, SATY.white], ...[...SATY_FIBS, ...(ext ? SATY_EXT : [])].flatMap(([f, c]) => [
+                [`+${+(f * 100).toFixed(1)}%`, d.close + f * d.atr, c || SATY.aqua],
+                [`−${+(f * 100).toFixed(1)}%`, d.close - f * d.atr, c || SATY.yellow]])];
+        }
+        // the info box: trend (8 / 21 / 34 averages in order), the period's range so far against
+        // its ATR, triggers
+        function atrBadges(d, price, r, mode = 'D') {
+            if (!d || !d.atr) return [];
+            const bull = r && r.e34 != null && price >= r.e8 && r.e8 >= r.e21 && r.e21 >= r.e34;
+            const bear = r && r.e34 != null && price <= r.e8 && r.e8 <= r.e21 && r.e21 <= r.e34;
+            const range = d.high - d.low, pct = 100 * range / d.atr, f = x => x.toFixed(2);
+            return [[{ text: `ATR LEVELS · trend ${bull ? 'up' : bear ? 'down' : 'mixed'}`, bg: bull ? '#4caf50' : bear ? '#ff5252' : '#ff9800' }],
+                    [{ text: `${ATR_MODES[mode]} range ${f(range)} is ${pct.toFixed(1)}% of ATR ${f(d.atr)}`, bg: pct <= 70 ? '#4caf50' : pct >= 90 ? '#ff5252' : '#ff9800' }],
+                    [{ text: `Calls > ${f(d.close + 0.236 * d.atr)} | +1 ATR ${f(d.close + d.atr)}`, bg: '#00bcd4' }],
+                    [{ text: `Puts < ${f(d.close - 0.236 * d.atr)} | −1 ATR ${f(d.close - d.atr)}`, bg: '#ffeb3b' }]];
+        }
+
+        // Drawn on a series: attach with series.attachPrimitive
+        class SatyDraw {
+            constructor(zOrder) { this._view = { zOrder: () => zOrder, renderer: () => ({ draw: t => this._go(t) }) }; }
+            attached({ chart, series, requestUpdate }) { this._chart = chart; this._series = series; this._req = requestUpdate; }
+            detached() { this._chart = this._series = null; }
+            updateAllViews() {}
+            paneViews() { return [this._view]; }
+            redraw() { this._req && this._req(); }
+            _go(target) { if (this._chart) target.useMediaCoordinateSpace(({ context, mediaSize }) => this._draw(context, mediaSize)); }
+        }
+
+        // the two clouds, the 21 and 200 averages and the 13 / 48 cross arrows, behind the candles
+        class SatyRibbon extends SatyDraw {
+            constructor() { super('bottom'); this._rows = []; }
+            setRows(rows, bars) { this._rows = rows; this._bars = bars; this.redraw(); }
+            _draw(ctx) {
+                const ts = this._chart.timeScale(), view = ts.getVisibleRange(), y = v => this._series.priceToCoordinate(v);
+                if (!view || !this._rows.length) return;
+                let a = this._rows.findIndex(r => r.time >= view.from), b = this._rows.length;
+                if (a < 0) return;
+                while (b > a && this._rows[b - 1].time > view.to) b--;
+                a = Math.max(0, a - 1); b = Math.min(this._rows.length, b + 1);
+                const pts = [];
+                for (let i = a; i < b; i++) {
+                    const r = this._rows[i], x = ts.timeToCoordinate(r.time);
+                    if (x == null) continue;
+                    const p = { x, r, bar: this._bars[i] };
+                    for (const k of ['e8', 'e13', 'e21', 'e48', 'e200']) p[k] = r[k] == null ? null : y(r[k]);
+                    pts.push(p);
+                }
+                // stretches where hi stays on one side of lo; each is one shape
+                const runs = (hi, lo, draw) => {
+                    for (let i = 1; i < pts.length; i++) {
+                        const ok = j => pts[j][hi] != null && pts[j][lo] != null, above = j => pts[j].r[hi] >= pts[j].r[lo];
+                        if (!ok(i - 1) || !ok(i)) continue;
+                        let j = i;
+                        while (j + 1 < pts.length && ok(j + 1) && above(j + 1) === above(i)) j++;
+                        draw(pts.slice(i - 1, j + 1), above(i));
+                        i = j;
+                    }
+                };
+                const cloud = (hi, lo, up, down) => runs(hi, lo, (run, above) => {
+                    ctx.beginPath();
+                    run.forEach((p, i) => (i ? ctx.lineTo(p.x, p[hi]) : ctx.moveTo(p.x, p[hi])));
+                    for (let i = run.length - 1; i >= 0; i--) ctx.lineTo(run[i].x, run[i][lo]);
+                    ctx.closePath(); ctx.fillStyle = above ? up : down; ctx.fill();
+                });
+                const line = (key, hi, lo, up, down) => runs(hi, lo, (run, above) => {
+                    ctx.beginPath();
+                    run.forEach((p, i) => (i ? ctx.lineTo(p.x, p[key]) : ctx.moveTo(p.x, p[key])));
+                    ctx.strokeStyle = above ? up : down; ctx.lineWidth = 1.5; ctx.stroke();
+                });
+                cloud('e13', 'e48', SATY_CLOUD.slowUp, SATY_CLOUD.slowDown);
+                cloud('e8', 'e21', SATY_CLOUD.up, SATY_CLOUD.down);
+                line('e200', 'e21', 'e200', SATY.blue, SATY.orange);
+                line('e21', 'e8', 'e21', SATY.green, SATY.red);
+                ctx.fillStyle = SATY.white;
+                for (const p of pts) {
+                    if (!p.r.arrow) continue;
+                    const up = p.r.arrow > 0, base = up ? y(p.bar.high) - 5 : y(p.bar.low) + 5, tip = base + (up ? -7 : 7);
+                    ctx.beginPath(); ctx.moveTo(p.x, tip); ctx.lineTo(p.x - 5, base); ctx.lineTo(p.x + 5, base); ctx.closePath(); ctx.fill();
+                }
+            }
+        }
+
+        // each day's ATR levels across its own candles (the same ones all week in Multiday mode, and
+        // so on); the newest day's run on to the right edge, named
+        class SatyAtr extends SatyDraw {
+            constructor() { super('bottom'); this._days = []; }
+            setDays(days, ext) { this._days = days; this._ext = ext; this.redraw(); }
+            _draw(ctx, size) {
+                const ts = this._chart.timeScale();
+                ctx.font = "10px 'Courier New', monospace"; ctx.textBaseline = 'bottom'; ctx.textAlign = 'left';
+                this._days.forEach((d, i) => {
+                    const newest = i === this._days.length - 1, half = (ts.options().barSpacing || 6) / 2;
+                    const x0 = ts.timeToCoordinate(d.from), xEnd = ts.timeToCoordinate(d.to);
+                    if (!d.atr || x0 == null || xEnd == null) return;
+                    const a = Math.max(0, x0 - half), b = newest ? size.width : Math.min(size.width, xEnd + half);
+                    if (b <= a) return;
+                    for (const [name, price, color] of satyLevels(d, this._ext)) {
+                        const y = this._series.priceToCoordinate(price);
+                        if (y == null || y < 0 || y > size.height) continue;
+                        ctx.globalAlpha = 0.6; ctx.strokeStyle = color; ctx.lineWidth = color === SATY.dark ? 1 : 2;
+                        ctx.beginPath(); ctx.moveTo(a, y); ctx.lineTo(b, y); ctx.stroke();
+                        ctx.globalAlpha = 1;
+                        if (newest) { ctx.fillStyle = color === SATY.dark ? SATY.gray : color; ctx.fillText(name, a + 4, y - 2); }
+                    }
+                });
+            }
+        }
+
+        // a pane's title at its top left, and coloured boxes at its top right (inset px from the
+        // edge): rows of {text, bg}
+        class PaneBadges extends SatyDraw {
+            constructor(title, inset) { super('top'); this._title = title || ''; this._inset = inset || 4; this._boxes = []; }
+            set(boxes) { this._boxes = boxes; this.redraw(); }
+            _draw(ctx, size) {
+                ctx.font = "10px 'Courier New', monospace"; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+                if (this._title) { ctx.fillStyle = '#8a8a9c'; ctx.fillText(this._title, 6, 9); }
+                this._boxes.forEach((row, r) => {
+                    let x = size.width - this._inset;
+                    for (const { text, bg } of [...row].reverse()) {
+                        const w = Math.ceil(ctx.measureText(text).width) + 8;
+                        x -= w;
+                        ctx.fillStyle = bg; ctx.fillRect(x, 2 + r * 15, w, 14);
+                        ctx.fillStyle = '#000'; ctx.fillText(text, x + 4, 9.5 + r * 15);
+                    }
+                });
+            }
+        }
+
+        // a bar's ET day and clock ('2026-12-29', '16:00'), kept per bar: formatting is slow
+        const _satyFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', hourCycle: 'h23',
+            year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+        const _satyClock = new Map();
+        function satyClock(t) {
+            let c = _satyClock.get(t);
+            if (!c) {
+                const p = Object.fromEntries(_satyFmt.formatToParts(t * 1000).map(x => [x.type, x.value]));
+                _satyClock.set(t, c = { day: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}` });
+            }
+            return c;
+        }
+        // the chart's days: [{day, from, to, high, low, close, atr}]. close, atr: the last finished
+        // period's (mode); high, low: the running period's so far, that day included
+        function satyDays(bars, prior, mode) {
+            const out = [];
+            for (const b of bars) {
+                const { day } = satyClock(b.time), d = out[out.length - 1];
+                if (d && d.day === day) { d.to = b.time; d.high = Math.max(d.high, b.high); d.low = Math.min(d.low, b.low); }
+                else {
+                    const p = (prior[day] || {})[mode] || {};
+                    out.push({ day, from: b.time, to: b.time, close: p.close, atr: p.atr,
+                               high: Math.max(b.high, p.high ?? b.high), low: Math.min(b.low, p.low ?? b.low) });
+                }
+            }
+            return out;
+        }
+
+        // ── on the chart ──
+        const _satyOn = { ribbon: true, candles: true, atr: true, phase: true, ext: false, mode: 'D' };
+        try { Object.assign(_satyOn, JSON.parse(localStorage.getItem('saty') || '{}')); } catch (_) {}
+        if (!ATR_MODES[_satyOn.mode]) _satyOn.mode = 'D';
+        let _satyWarm = { key: '', tf: 0, bars: [], days: {} };    // from before the chart's first candle
+
+        function satyNow() {
+            const tf = selectedTF.SPX || 1, bars = aggregateCandles(rawCandles.SPX || [], tf);
+            if (!bars.length) return null;
+            const days = _satyWarm.days, first = bars[0].time;
+            const warm = _satyWarm.tf === tf ? _satyWarm.bars.filter(b => b.time < first) : [];
+            const shown = bars.map(b => {
+                const c = satyClock(b.time);
+                return { ...b, after: c.time >= ((days[c.day] || {}).end || '16:00') };
+            });
+            return { tf, bars, rows: satyCalc([...warm, ...shown]).slice(warm.length), days: satyDays(bars, days, _satyOn.mode) };
+        }
+
+        // the bars before the chart's first candle, for this timeframe; again when either changes or
+        // a new day starts. Without them the averages start at the chart's left edge.
+        async function loadSatyWarm(s) {
+            const key = [s.tf, s.bars[0].time, s.days[s.days.length - 1].day].join('|');
+            if (_satyWarm.key === key) return;
+            _satyWarm.key = key;
+            try {
+                const res = await fetch(`/api/saty/SPX?minutes=${s.tf}&before=${s.bars[0].time}`);
+                if (!res.ok) throw new Error(res.status);
+                const j = await res.json();
+                if (_satyWarm.key !== key) return;                 // changed again meanwhile
+                _satyWarm = { key, tf: s.tf, days: j.days,
+                              bars: j.bars.map(([time, high, low, close]) => ({ time, high, low, close })) };
+                drawSaty();
+            } catch (e) {
+                if (_satyWarm.key === key) _satyWarm.key = '';     // the next draw tries again
+                console.warn('[saty]', e);
+            }
+        }
+
+        const satyPhasePoint = r => ({
+            osc:  r.osc == null ? { time: r.time } : { time: r.time, value: r.osc, color: r.comp ? SATY.light : r.osc >= 0 ? SATY.green : SATY.red },
+            zero: { time: r.time, value: 0, color: r.comp ? SATY.light : SATY.dark },
+            dot:  r.dot == null ? { time: r.time } : { time: r.time, value: r.dot } });
+
+        // the Phase Oscillator's pane, under the /ES volume
+        function satyPhasePane(e) {
+            if (!!e.phase === _satyOn.phase) return;
+            if (e.phase) {
+                Object.values(e.phase.series).forEach(sr => e.chart.removeSeries(sr));      // the empty pane goes with them
+                e.phase = null;
+            } else {
+                const add = o => e.chart.addSeries(LWC.LineSeries, { lineWidth: 2, lastValueVisible: false, priceLineVisible: false,
+                    crosshairMarkerVisible: false, priceFormat: { type: 'custom', minMove: 0.1, formatter: v => v.toFixed(1) }, ...o }, 2);
+                const zero = add({}), osc = add({ lastValueVisible: true }), badges = new PaneBadges('PHASE OSCILLATOR');
+                const dot = add({ lineVisible: false, pointMarkersVisible: true, pointMarkersRadius: 2.5, color: SATY.yellow });
+                for (const [v, color] of [[100, SATY.light], [61.8, SATY.gray], [23.6, SATY.dark]]) for (const price of [v, -v])
+                    zero.createPriceLine({ price, color, lineWidth: 1, lineStyle: LWC.LineStyle.Solid, axisLabelVisible: false, title: '' });
+                // always room for the ±100 lines
+                zero.applyOptions({ autoscaleInfoProvider: () => ({ priceRange: { minValue: -108, maxValue: 108 } }) });
+                osc.attachPrimitive(badges);
+                e.phase = { series: { zero, osc, dot }, badges };
+                osc.priceScale().applyOptions({ scaleMargins: { top: 0.14, bottom: 0.04 } });
+            }
+            // the candles keep about two thirds of the chart, the panes under them share the rest
+            const p = e.chart.panes();
+            [_satyOn.phase ? 3.4 : 3, 1, 1].forEach((f, i) => { try { p[i] && p[i].setStretchFactor(f); } catch (_) {} });
+        }
+
+        function satyBoxes(e, s) {
+            const last = s.bars.length - 1, d = s.days[s.days.length - 1];
+            e.satyInfo.set(_satyOn.atr ? atrBadges(d, s.bars[last].close, s.rows[last], _satyOn.mode) : []);
+            e.satyRibbon.setRows(_satyOn.ribbon ? s.rows : [], s.bars);
+            e.satyAtr.setDays(_satyOn.atr ? s.days : [], _satyOn.ext);
+            if (e.phase) e.phase.badges.set(s.rows[last].comp ? [[{ text: 'Compression', bg: SATY.light }]] : []);
+        }
+
+        // everything, from the candles as loaded (new data, timeframe, a button)
+        function drawSaty() {
+            const e = priceCharts.SPX, s = e && e.satyRibbon && satyNow();
+            if (!s) return;
+            satyPhasePane(e);
+            e.candleSeries.setData(s.bars.map((b, i) => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close,
+                                                           ...(_satyOn.candles ? satyCandle(b, s.rows[i]) : {}) })));
+            if (e.phase) {
+                const pts = s.rows.map(satyPhasePoint);
+                for (const k of ['zero', 'osc', 'dot']) e.phase.series[k].setData(pts.map(p => p[k]));
+            }
+            satyBoxes(e, s);
+            loadSatyWarm(s);
+        }
+
+        // the running candle moved: its last point only. Returns that candle's colours.
+        function satyLive(time) {
+            const e = priceCharts.SPX, s = e && e.satyRibbon && satyNow();
+            if (!s) return {};
+            const last = s.bars.length - 1, b = s.bars[last], r = s.rows[last];
+            if (b.time !== time) return {};
+            if (e.phase) { const p = satyPhasePoint(r); for (const k of ['zero', 'osc', 'dot']) e.phase.series[k].update(p[k]); }
+            satyBoxes(e, s);
+            return _satyOn.candles ? satyCandle(b, r) : {};
+        }
+
+        // the buttons: ribbon / candles / atr / phase switch over; ext (on, off) and mode are set.
+        // Setting one shows the ATR levels if they were off.
+        function satyButtons(root) {
+            root.querySelectorAll('[data-saty]').forEach(b => b.classList.toggle('active', _satyOn[b.dataset.saty]));
+            root.querySelectorAll('[data-atrext]').forEach(b => b.classList.toggle('active', (b.dataset.atrext === 'on') === _satyOn.ext));
+            root.querySelectorAll('[data-atrmode]').forEach(b => b.classList.toggle('active', b.dataset.atrmode === _satyOn.mode));
+        }
+        function setSaty(change) {
+            Object.assign(_satyOn, change);
+            try { localStorage.setItem('saty', JSON.stringify(_satyOn)); } catch (_) {}
+            satyButtons(document);
+            drawSaty();
+        }
+        // ── SATY END ──
+
         // ── ES volume under the SPX chart ─────────────────────────────────────
         let _esCandles = [];      // ES 1-min candles {time, open, high, low, close, volume}
-        let _esSplit   = {};      // epoch sec -> [buy, sell] from the tick rule
 
         async function fetchEsVolume() {
+            if (_replayDate) return;                   // the replay has its day already
             try {
-                const [c, sp] = await Promise.all([fetch('/api/price/ES' + replayQ('?')), fetch('/api/volume_split/ES' + replayQ('?'))]);
-                if (c.ok)  _esCandles = await c.json();
-                if (sp.ok) _esSplit   = await sp.json();
+                const c = await fetch('/api/price/ES');
+                const bars = c.ok ? await c.json() : null;
+                if (_replayDate) return;
+                if (bars) _esCandles = bars;
                 drawEsVolume();
             } catch (e) { console.warn('[ES volume]', e); }
+        }
+
+        // the running /ES candle from the stream, drawn at most once a second
+        let _esDraw = null;
+        function liveEsCandle(c) {
+            const last = _esCandles[_esCandles.length - 1];
+            if (_replayDate || !last || c.time < last.time) return;
+            if (c.time === last.time) _esCandles[_esCandles.length - 1] = c; else _esCandles.push(c);
+            _esDraw = _esDraw || setTimeout(() => { _esDraw = null; drawEsVolume(); }, 1000);
         }
 
         // Bucket ES volume to the SPX timeframe, only at times the SPX chart has bars
         // (so overnight ES doesn't add empty time points to the candles).
         function drawEsVolume() {
             const e = priceCharts.SPX;
-            if (!e?.esVolTotal || !_esCandles.length) return;
-            const bucket  = (selectedTF.SPX || 1) * 60;
-            const spxTimes = new Set(aggregateCandles(rawCandles.SPX || [], selectedTF.SPX || 1).map(c => c.time));
-            const agg = new Map();    // t -> {vol, buy, sell, measured}
-            const esFirst = _esCandles[0].time;
-            for (const c of [..._esOlderCandles.filter(c => c.time < esFirst), ..._esCandles]) {
-                const t = Math.floor(c.time / bucket) * bucket;
-                if (!spxTimes.has(t)) continue;
-                const a = agg.get(t) || { vol: 0, buy: 0, sell: 0, measured: true };
-                const split = _esSplit[c.time] || _esOlderSplit[c.time];
-                let buy, sell;
-                if (split && split[0] + split[1] > 0) {
-                    const k = c.volume / (split[0] + split[1]);       // scale to the candle's volume
-                    buy = split[0] * k; sell = split[1] * k;
-                } else {
-                    const range = c.high - c.low;
-                    const f = range > 0 ? (c.close - c.low) / range : 0.5;   // close location in the bar
-                    buy = c.volume * f; sell = c.volume - buy; a.measured = false;
-                }
-                a.vol += c.volume; a.buy += buy; a.sell += sell;
-                agg.set(t, a);
-            }
-            // Full bar in the dominant side's colour, the smaller side drawn from 0 over it:
-            // minority at the bottom, dominant on top.
-            const pts = [...agg].sort((x, y) => x[0] - y[0]);
-            // Solid colours: the smaller side is drawn on top of the bigger one, and any
-            // transparency blends them (red over green turned salmon). Estimated bars use
-            // darker solid shades instead of fading.
-            const col = (buy, a) => buy ? (a.measured ? '#00e676' : '#1f5c3e')
-                                        : (a.measured ? '#ff5252' : '#6b2a2a');
-            e.esVolTotal.setData(pts.map(([time, a]) => ({ time, value: a.vol, color: col(a.buy >= a.sell, a) })));
-            e.esVolSell.setData(pts.map(([time, a]) => ({ time, value: Math.min(a.buy, a.sell),
-                                                            color: col(a.buy < a.sell, a) })));
+            if (!e?.esVolTotal || (!_esCandles.length && !_replayDate)) return;
+            const tf = selectedTF.SPX || 1;
+            const spxTimes = new Set(aggregateCandles(rawCandles.SPX || [], tf).map(c => c.time));
+            const esFirst = _esCandles[0]?.time ?? Infinity;
+            const bars = aggregateCandles([..._esOlderCandles.filter(c => c.time < esFirst), ..._esCandles], tf)
+                .filter(c => spxTimes.has(c.time));
+            // Full bar in the bigger side's colour, the smaller side drawn from 0 over it. Solid
+            // colours: transparency blends them (red over green turned salmon).
+            const GREEN = '#00e676', RED = '#ff5252', stacks = bars.map(volumeStack);
+            e.esVolTotal.setData(bars.map((c, i) => ({ time: c.time, value: c.volume, color: stacks[i].buy >= stacks[i].sell ? GREEN : RED })));
+            e.esVolSell.setData(bars.map((c, i) => ({ time: c.time, value: Math.min(stacks[i].buy, stacks[i].sell),
+                                                      color: stacks[i].buy >= stacks[i].sell ? RED : GREEN })));
+            e.esBadges.set(stacks.length ? stackBadges(stacks[stacks.length - 1]) : []);
         }
 
         // ── Level lines: History / Now / Off ──────────────────────────────────
@@ -2180,14 +2779,20 @@
         }
 
         async function fetchGammaLevels() {
+            if (_replayDate) {                         // a new view of the replayed day
+                const day = _replayDay;
+                if (!day) return;
+                await loadReplaySteps(day);
+                if (day === _replayDay) showGammaLevels(replayLevels(day));
+                return;
+            }
+            const L = await getJson(`/api/gamma_levels/SPX?mode=${replayMode()}`, null);
+            if (!_replayDate) showGammaLevels(L);
+        }
+        function showGammaLevels(L) {
             const el = document.getElementById('gamma-levels-SPX');
             const e  = priceCharts.SPX;
             if (!el || !e) return;
-            let L = null;
-            try {
-                const res = await fetch(`/api/gamma_levels/SPX?mode=${_zoneMode === 'off' ? 'all' : _zoneMode}` + replayQ('&'));
-                L = res.ok ? await res.json() : null;
-            } catch (_) {}
             _gammaLines.forEach(l => { try { e.candleSeries.removePriceLine(l); } catch (_) {} });
             _gammaLines = [];
             e.zones?.setAirPockets(L && _zoneMode !== 'off' ? L.air_pockets : []);
@@ -2241,11 +2846,21 @@
             if (rec && c && c.calls) rec.textContent = `(experimental · live ${c.hits}/${c.calls})`;
         }
 
+        // net GEX at the replay clock, as recorded; a day rebuilt from option prices has only its
+        // heatmap's strikes to add up
+        const replayTotalGex = () => _levelHistory.at(-1)?.total_gex
+            ?? _heatmapDay?.all?.at(-1)?.reduce((a, b) => a + b, 0) ?? null;
+
         // part 'label': the regime, shown in the controls row so it's always visible (the
         // explanation is in its tooltip); 'note': what it means, at the start of the levels bar
         function regimeChipHtml(part = 'label') {
             let neg, label;
-            if (_replayDate) {
+            if (_replayAt != null) {
+                const total = replayTotalGex();
+                if (total == null) return '';
+                neg = total < 0;
+                label = `${neg ? 'NEGATIVE' : 'POSITIVE'} GAMMA`;
+            } else if (_replayDate) {
                 const d = _hmRel?.days?.[_replayDate];
                 if (!d) return '';
                 neg = d.neg_share >= 0.5;
@@ -2259,7 +2874,7 @@
             const what = neg ? 'dealers chase moves: bright bands may not hold, red zones speed price up'
                              : 'dealers lean against moves: bright bands act as brakes / magnets';
             const s = _hmRel?.[neg ? 'neg' : 'pos'];
-            const stat = s && s.n
+            const stat = s && s.n && _replayAt == null           // (the record counts later days too)
                 ? ` · past ${neg ? 'negative' : 'positive'}-gamma days: bright bands ${s.ratio >= 1.15 ? `slowed price ${s.ratio}×` : `did not slow price (${s.ratio}×)`}, ${s.n} day${s.n > 1 ? 's' : ''}`
                 : '';
             const tip = 'Gamma regime = sign of net GEX, all expirations. Positive: dealers are long gamma and trade against moves, '
@@ -2275,7 +2890,8 @@
 
         // Only touches the DOM when the regime flips (GEX updates arrive every ~2 s)
         function renderRegimeChip(force) {
-            const key = _replayDate ? `r${_replayDate}` : (_liveTotalGex == null ? null : `${_liveTotalGex < 0}|${marketClosed()}`);
+            const total = replayTotalGex();
+            const key = _replayAt != null ? `at${total == null ? '' : total < 0}` : _replayDate ? `r${_replayDate}` : (_liveTotalGex == null ? null : `${_liveTotalGex < 0}|${marketClosed()}`);
             if (!force && key === _regimeShown) return;
             _regimeShown = key;
             const top = document.getElementById('zone-regime-top');
@@ -3815,13 +4431,25 @@
                     priceCharts.SPX.esVolTotal.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0 } });
                     // the price pane's 18% bottom margin was room for SPX volume, which doesn't exist
                     candleSeries.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0.05 } });
+                    // the replay clock starts on one candle: at least 60 pts of price in view, for the strikes around it
+                    candleSeries.applyOptions({ autoscaleInfoProvider: own => {
+                        const r = own();
+                        if (_replayAt == null || !r?.priceRange) return r;
+                        const { minValue: lo, maxValue: hi } = r.priceRange, more = Math.max(0, 60 - (hi - lo)) / 2;
+                        return { ...r, priceRange: { minValue: lo - more, maxValue: hi + more } };
+                    } });
                     // a quarter of the chart at any size (a 110 px height was set while the chart
                     // was still small, and grew with it to more than the candles' pane)
                     try { chart.panes()[0].setStretchFactor(3); chart.panes()[1].setStretchFactor(1); } catch (_) {}
+                    priceCharts.SPX.esBadges = new PaneBadges('/ES VOLUME · est.');
+                    priceCharts.SPX.esVolTotal.attachPrimitive(priceCharts.SPX.esBadges);
                     fetchEsVolume();
                     priceCharts.SPX.zones = new GammaZones(() => (selectedTF.SPX || 1) * 60);
                     priceCharts.SPX.zones.setWallStyle(_wallStyle);
                     candleSeries.attachPrimitive(priceCharts.SPX.zones);
+                    // over the heatmap, behind the candles; the info box on top, clear of the level labels at the right
+                    for (const [k, d] of [['satyAtr', new SatyAtr()], ['satyRibbon', new SatyRibbon()], ['satyInfo', new PaneBadges('', 104)]])
+                        candleSeries.attachPrimitive(priceCharts.SPX[k] = d);
                     if (_heatmap) priceCharts.SPX.zones.setData(_heatmap, _zoneMode);
                     _medalLines = [];                  // a new candle series: the old labels went with the old one
                     _keyLines = [];
@@ -3840,6 +4468,7 @@
                 applyFlowMarkers();
                 applyGexLevels('SPX');
                 applyGexLevels('ES');   // ES mirrors SPX levels
+                drawSaty();
             }
             if (symbol === 'ES') applyGexLevels('ES');
 
@@ -3916,9 +4545,10 @@
             if (!entry) return;
 
             _setSeriesData(entry.candleSeries, entry.volumeSeries, display);
+            if (symbol === 'SPX' && _replayDay) { drawReplay(); fitReplay(); return; }
             entry.chart.timeScale().fitContent();
             applySessionMarkers(symbol);
-            if (symbol === 'SPX') { applyGexLevels('SPX'); drawLevelTrails(); drawEsVolume(); }
+            if (symbol === 'SPX') { applyGexLevels('SPX'); drawLevelTrails(); drawEsVolume(); drawSaty(); }
 
             // Re-render trail chart at new TF
             renderTrailChart(symbol, raw);
@@ -4075,6 +4705,7 @@
         function updatePriceCandle(symbol, candle) {
             // candle: { symbol, time (sec), open, high, low, close, volume }
             if (_replayDate && symbol === 'SPX') return;   // replaying a past day
+            if (symbol === 'ES') liveEsCandle(candle);
             const entry = priceCharts[symbol];
             if (!entry) return;   // chart not yet loaded — polling will catch it
 
@@ -4148,6 +4779,7 @@
                 high:  agg.high,
                 low:   agg.low,
                 close: agg.close,
+                ...(symbol === 'SPX' ? satyLive(agg.time) : {}),
             });
             entry.volumeSeries.update(volBar(agg, 0.25));
 
@@ -4256,10 +4888,19 @@
         const _flowMarkers = [];   // raw alert dicts — rendered via applySessionMarkers
         let _flowBursts = [];      // flagged bursts of 0DTE flow (src/flow_burst.py), today's or the replayed day's
 
+        // which arrows the price chart draws (the ARROWS buttons)
+        const _arrowsOn = { flow: true, burst: true };
+        try { Object.assign(_arrowsOn, JSON.parse(localStorage.getItem('arrows') || '{}')); } catch (_) {}
+        function setArrows(kind, on) {
+            _arrowsOn[kind] = on;
+            try { localStorage.setItem('arrows', JSON.stringify(_arrowsOn)); } catch (_) {}
+            document.querySelectorAll('[data-arrows]').forEach(b => b.classList.toggle('active', _arrowsOn[b.dataset.arrows]));
+            applyFlowMarkers();
+        }
+
         async function loadFlowBursts() {
-            const day = _replayDate;
-            const list = await fetch('/api/flow_bursts' + replayQ('?')).then(r => r.ok ? r.json() : []).catch(() => []);
-            if (day === _replayDate) { _flowBursts = list; applyFlowMarkers(); }
+            const list = await fetch('/api/flow_bursts').then(r => r.ok ? r.json() : []).catch(() => []);
+            if (!_replayDate) { _flowBursts = list; applyFlowMarkers(); }
         }
 
         // a new one: its arrow on the chart and a note on the page (Windows shows its own)
@@ -4592,11 +5233,11 @@
                 return nearest;
             };
             // flagged bursts, in gold: what was bought or sold and how many times today's normal
-            const bursts = _flowBursts.map(f => ({
+            const bursts = (_arrowsOn.burst ? _flowBursts : []).map(f => ({
                 time: nearestTo(f.time - 60), color: '#ffd54a', shape: f.dir > 0 ? 'arrowUp' : 'arrowDown',
                 position: f.dir > 0 ? 'belowBar' : 'aboveBar', size: 2, text: f.one ? `ONE TRADE ${f.mult.toFixed(1)}x` : `${f.what.split(',')[0].toUpperCase()} ${f.mult.toFixed(1)}x`,
             }));
-            return _flowSignals(_flowMarkers).map(f => {
+            return _flowSignals(_arrowsOn.flow ? _flowMarkers : []).map(f => {
                 const t = f.time || Math.floor(Date.now() / 1000);
                 const up = f.dir > 0;
                 return {
@@ -4713,10 +5354,13 @@
         }
 
         async function fetchPrice(symbol) {
+            const replaying = () => symbol === 'SPX' && _replayDate;     // the replay has its day already
+            if (replaying()) return;
             try {
-                const res = await fetch(`/api/price/${symbol}${symbol === 'SPX' ? replayQ('?') : ''}`);
+                const res = await fetch(`/api/price/${symbol}`);
                 if (!res.ok) return;
                 const candles = await res.json();
+                if (replaying()) return;
                 renderPriceChart(symbol, candles);
             } catch (e) { console.error(`Price ${symbol}:`, e); }
         }

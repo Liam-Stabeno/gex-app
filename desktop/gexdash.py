@@ -5,7 +5,8 @@ Windows windows.
 GEXDash.exe opens the control panel only. Its buttons open a panel of the dashboard page
 (?panel=price | gex | rolling | ddoi, or the whole page), or one chart (gex0: the 0DTE GEX,
 gexlater: the dated one with its slider, charm, flow: the /flow page of 0DTE contracts
-bought / sold by strike) in its own window, or bring that window to the
+bought / sold by strike, big: the /big_picture page of daily candles and the areas where past
+days line up) in its own window, or bring that window to the
 front when it's already open; ✕ closes one. '+ Rolling chart' opens one more single rolling
 profile chart every click (?panel=rp1&inst=N: its own time frame and Volume / Flow GEX,
 kept per number). Closing the control panel closes them all. Each window (the control panel
@@ -51,16 +52,17 @@ PANELS = {   # panel: (window title, default x, y, width, height); 'all' = the w
     'gexlater': ('GEX Dash · Later GEX',      120, 100, 760, 820),
     'charm':   ('GEX Dash · Charm map',       180, 100, 620, 760),
     'flow':    ('GEX Dash · 0DTE flow',       100, 60, 1500, 900),
+    'big':     ('GEX Dash · Big picture',     140, 60, 1500, 900),
 }
-PAGES = {'all': '/', 'flow': '/flow'}   # a panel that's its own page; the rest are /?panel=<name>
+PAGES = {'all': '/', 'flow': '/flow', 'big': '/big_picture'}   # a panel that's its own page; the rest are /?panel=<name>
 LABELS = {'price': 'Price', 'gex': 'GEX', 'rolling': 'Rolling profile', 'ddoi': 'Dealer OI', 'all': 'Whole dashboard',
           'gex0': '0DTE GEX', 'gexlater': 'Later GEX (date slider)', 'charm': 'Charm map',
-          'flow': '0DTE flow (bought / sold)'}
-SINGLES = ('gex0', 'gexlater', 'charm', 'flow')  # under SINGLE CHARTS in the panel; 'Open all' opens the first four
+          'flow': '0DTE flow (bought / sold)', 'big': 'Big picture'}
+SINGLES = ('big', 'gex0', 'gexlater', 'charm', 'flow')  # under SINGLE CHARTS in the panel; 'Open all' opens the first four
 SOLO = 'rp1'                    # single rolling profile charts: windows 'rp1-1', 'rp1-2', ...
 SOLO_TITLE = 'GEX Dash · Rolling chart {n}'
 SOLO_PLACE = lambda n: (240 + 30 * (n - 1), 80 + 30 * (n - 1), 520, 760)
-CONTROL_PLACE = (1500, 40, 300, 560)
+CONTROL_PLACE = (1500, 40, 300, 600)
 HOME = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'GEXDash')
 STATE = os.path.join(HOME, 'windows.json')
 SAVE_EVERY_SEC = 1.0

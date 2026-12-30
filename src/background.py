@@ -225,6 +225,12 @@ def load_level_history(sym: str, day=None) -> list:
         except (TypeError, ValueError):
             return None
 
+    def total(v):                      # net GEX: either sign (the replay's gamma regime)
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
     out = []
     with open(path, newline='') as f:
         for r in csv.DictReader(f):
@@ -235,7 +241,8 @@ def load_level_history(sym: str, day=None) -> list:
             out.append({'time': t, 'spot': num(r.get('spot')),
                         'flip_level': num(r.get('flip_level')), 'put_wall': num(r.get('put_wall')),
                         'call_wall': num(r.get('call_wall')), 'pin': num(r.get('pin')),
-                        'pin_enhanced': num(r.get('true_pin'))})
+                        'pin_enhanced': num(r.get('true_pin')),
+                        'total_gex': total(r.get('total_gex'))})
     return out
 
 

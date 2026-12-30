@@ -128,6 +128,26 @@ def register(app):
         """Today's 0DTE flow by strike: bought vs sold, IV, price (strike_flow.py)."""
         return render_template('flow.html')
 
+    @app.route('/big_picture')
+    def big_picture_page():
+        """SPX's daily candles with the areas where past days line up (big_picture.py)."""
+        return render_template('big_picture.html')
+
+    @app.route('/api/big_picture/<symbol>')
+    def api_big_picture(symbol):
+        """Every session's [date, open, high, low, close] and the newest saved areas; with
+        ?last=1 only today's candle so far and the areas' date (the page asks every 5 s)."""
+        import big_picture
+        symbol = symbol.upper().replace('$', '')
+        if symbol != 'SPX':
+            return jsonify({'error': 'SPX only'}), 404
+        with _cache_lock:
+            minutes = list(_candle_cache.get('$SPX', []))
+        today, areas = datetime.now(ET).date(), big_picture.latest_areas(symbol)
+        if request.args.get('last'):
+            return jsonify({'bar': big_picture.today_bar(minutes, today), 'asof': areas and areas['asof']})
+        return jsonify({'bars': big_picture.daily('$SPX', minutes, today), 'areas': areas})
+
     @app.route('/api/strike_flow/<symbol>')
     def api_strike_flow(symbol):
         """0DTE contracts bought / sold by strike, IV and price by minute, for today or ?date=,
@@ -219,13 +239,16 @@ def register(app):
 
     @app.route('/api/gamma_levels/<symbol>')
     def api_gamma_levels(symbol):
-        """Walls, trapdoor, squeeze, support/resistance, air pockets, brakes at spot."""
+        """Walls, trapdoor, squeeze, support/resistance, air pockets, brakes at spot.
+        ?date=&steps=1: a list of them at every snapshot of that day, for the replay."""
         import gex_stats
         mode = request.args.get('mode', 'all')
         try:
             day = _req_day()
         except ValueError:
             return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
+        if request.args.get('steps'):
+            return jsonify(gex_stats.gamma_level_steps(mode, symbol.upper().replace('$', ''), day=day))
         if day is not None and day != datetime.now(ET).date():      # replay: that day's own spot
             return jsonify(gex_stats.current_gamma_levels(None, mode, symbol.upper().replace('$', ''), day=day))
         key = f'${symbol}' if symbol == 'SPX' else symbol
@@ -310,6 +333,23 @@ def register(app):
             'close':  c['close'],
             'volume': c['volume'],
         } for c in candles])
+
+    @app.route('/api/saty/<symbol>')
+    def api_saty(symbol):
+        """For the chart's Saty indicators: the bars before its first candle (?minutes= the
+        timeframe, ?before= that candle's epoch second), and the ATR levels' previous close
+        and ATR in every mode, for each day from that candle's through today."""
+        import saty
+        key = '$SPX' if symbol == 'SPX' else f'/{symbol}' if symbol == 'ES' else symbol
+        try:
+            minutes, before = int(request.args['minutes']), int(request.args['before'])
+            first = datetime.fromtimestamp(before, tz=ET).date()
+        except (KeyError, ValueError, OverflowError, OSError):
+            return jsonify({'error': 'minutes and before (epoch seconds) are needed'}), 400
+        if minutes not in saty.MINUTES:
+            return jsonify({'error': f'minutes must be one of {saty.MINUTES}'}), 400
+        return jsonify({'bars': saty.warmup_bars(key, minutes, before * 1000),
+                        'days': saty.prior_periods(key, first, datetime.now(ET).date())})
 
     @app.route('/api/all')
     def api_all():

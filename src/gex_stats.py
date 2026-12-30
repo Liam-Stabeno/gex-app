@@ -288,7 +288,8 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
     Returns {'times': [epoch s], 'spots', 'strikes': [...], 'all': [[gex per strike] per
     time], 'odte': [...], 'week': [...] (expirations through Friday), 'full': [...] (All plus
     every expiration past FULL_NEAR_DAYS, from the latest full-chain snapshot; empty on days
-    without one), 'rebuilt_until'} for
+    without one), 'full_from' (when that day's first full-chain snapshot came: the columns
+    before it borrow its later expirations), 'rebuilt_until'} for
     strikes within `band` pts of the day's spot
     range. Positive = dealers long gamma (hedging dampens moves); negative = amplifies.
 
@@ -310,7 +311,7 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
     exps = tuple(r['date'] for r in red_list)
     path = day_file(f'gex_grid_{sym}_{day.isoformat()}.jsonl', data_dir)
     # no columns yet (pre-market), but still the red days: the page builds their buttons from it
-    empty = {'times': [], 'spots': [], 'strikes': [], 'all': [], 'odte': [], 'week': [], 'full': [], 'rebuilt_until': None,
+    empty = {'times': [], 'spots': [], 'strikes': [], 'all': [], 'odte': [], 'week': [], 'full': [], 'full_from': None, 'rebuilt_until': None,
              **({'red': red_list} if red else {}), **{f'x:{e}': [] for e in exps}}
     rb_path = day_file(f'gex_grid_rebuilt_{sym}_{day.isoformat()}.jsonl', data_dir) if rebuilt else None
     if not path and not rb_path:              # (a day the app missed whole can have rebuilt minutes only)
@@ -346,7 +347,7 @@ def load_heatmap(sym: str = 'SPX', day=None, band: float = 250.0,
     strikes = sorted({k for _, _, by_k in snaps for k in by_k if lo <= k <= hi}
                      | {k for _, far in full for k in far if lo <= k <= hi})
     out = {'times': [], 'spots': [], 'strikes': strikes, 'all': [], 'odte': [], 'week': [], 'full': [],
-           'rebuilt_until': early[-1][0] if early else None}
+           'full_from': full[0][0] if full else None, 'rebuilt_until': early[-1][0] if early else None}
     if fill:
         out['rebuilt'] = []                               # per column, for holes inside the session too
     full_t = [t for t, _ in full]
@@ -540,6 +541,24 @@ def current_gamma_levels(spot: float | None, mode: str = 'all', sym: str = 'SPX'
         if mode not in ('all', 'full'):
             out['air_pockets'] = gamma_levels(h['strikes'], all_now, spot).get('air_pockets', [])
         out.update(mode=mode, as_of=h['times'][-1], live=bool(live))
+    return out
+
+
+def gamma_level_steps(mode: str = 'all', sym: str = 'SPX', data_dir: str = _DATA_DIR, day=None) -> list:
+    """The gamma levels at every snapshot of a day, for the chart's minute-by-minute replay:
+    [{'time', **gamma_levels()}], each worked out from that snapshot and the ones before it
+    only. Includes the minutes rebuilt for when the app wasn't running, like the replay's
+    heatmap (it loads the same way as /api/gex_heatmap, so a day is read once for both)."""
+    h = load_heatmap(sym, day=day, data_dir=data_dir, rebuilt=True, red=2)
+    out, prev = [], None
+    for t, spot, col, all_col in zip(h['times'], h['spots'], h.get(mode) or [], h['all']):
+        L = gamma_levels(h['strikes'], col, float(spot), prev=prev) if spot else None
+        if not L:
+            continue
+        prev = {k: (L[k]['strike'] if L[k] else None) for k in ('support', 'resistance', 'trapdoor', 'squeeze')}
+        if mode not in ('all', 'full'):                   # total gamma, as in current_gamma_levels
+            L['air_pockets'] = gamma_levels(h['strikes'], all_col, float(spot)).get('air_pockets', [])
+        out.append({'time': t, **L})
     return out
 
 

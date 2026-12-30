@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GEX · Big picture</title>
+<script src="https://unpkg.com/lightweight-charts@5.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; }
+    body { background: #0a0a0f; color: #e0e0e0; font-family: 'Courier New', monospace; font-size: 12px;
+           display: flex; flex-direction: column; padding: 6px; gap: 6px; overflow: hidden; }
+    .bar { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; }
+    h1 { color: #00d4ff; font-size: 13px; letter-spacing: 3px; margin-right: 6px; }
+    .btn { background: #12121a; border: 1px solid #2a2a3a; color: #9aa; font: inherit; font-size: 11px;
+           padding: 2px 8px; cursor: pointer; letter-spacing: 1px; }
+    .btn:hover { color: #fff; }
+    .btn.active { border-color: #00d4ff; color: #00d4ff; }
+    .grp { display: inline-flex; gap: 3px; }
+    #spot { font-size: 15px; font-weight: bold; color: #fff; }
+    .up { color: #00ff88; } .down { color: #ff4466; } .dim { color: #8a8a9c; }
+    #ohlc { color: #b4b4c4; }
+    .key { display: inline-flex; align-items: center; gap: 5px; color: #b4b4c4; font-size: 11px; }
+    .key i { width: 18px; height: 9px; display: inline-block; }
+    #status { margin-left: auto; color: #8a8a9c; font-size: 11px; }
+    #box { position: relative; flex: 1; min-height: 0; background: #12121a; border: 1px solid #1e1e2e; }
+    #chart { position: absolute; inset: 0; }
+    #tip { position: absolute; pointer-events: none; background: #14141e; border: 1px solid #2f2f44; padding: 7px 9px;
+           font-size: 11px; line-height: 1.5; display: none; z-index: 5; white-space: pre; }
+    #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #8a8a9c;
+           font-size: 13px; text-align: center; padding: 20px; pointer-events: none; z-index: 4; }
+</style>
+</head>
+<body>
+<div class="bar">
+    <h1>BIG PICTURE · SPX</h1>
+    <span id="spot">—</span><span id="change"></span>
+    <span class="grp" id="ranges" title="How far back to show. Drag to scroll, wheel to zoom, double-click the price axis to fit it again.">
+        <button class="btn" data-range="63">3M</button><button class="btn" data-range="126">6M</button><button class="btn" data-range="250">1Y</button><button class="btn" data-range="500">2Y</button><button class="btn" data-range="0">ALL</button></span>
+    <span class="grp">
+        <button class="btn" id="areas-btn" title="Show or hide the areas where the open, high, low and close of different days line up">AREAS</button>
+        <button class="btn" id="strong-btn" title="Only the areas that 10 or more different days of the past year landed in, and the ones you kept">10+ DAYS ONLY</button></span>
+    <button class="btn" id="pin-top" style="display:none" title="Keep this window above every other window">&#128204; KEEP ON TOP</button>
+    <span id="status">loading…</span>
+</div>
+<div class="bar">
+    <span id="ohlc">&nbsp;</span>
+    <span class="key" style="margin-left:auto"><i style="background:rgba(51,140,237,.5)"></i>Kept</span>
+    <span class="key"><i style="background:rgba(0,168,136,.5)"></i>10 or more days</span>
+    <span class="key"><i style="background:rgba(0,168,136,.26)"></i>Fewer days</span>
+    <span class="key" title="A map of where past days opened, turned and closed. Tested on 643 days: price turned at these areas no more often than at the same areas moved 12-44 points.">Days = in the past year · a map, not a signal</span>
+</div>
+<div id="box"><div id="chart"></div><div id="msg">Loading…</div><div id="tip"></div></div>
+<script>
+const PANEL = 'big';      // what GEXDash.exe's self-test reads from each window
+const POLL_MS = 5000;
+const $ = id => document.getElementById(id);
+
+// ── AREAS START (tests/big_picture.test.js) ──
+const STRONG_DAYS = 10;
+const isKept = a => a.group === 'kept', isStrong = a => a.days_year >= STRONG_DAYS;
+// whole points, a half going inward: 6938.5-6946.5 is 6939–6946
+const areaName = a => `${Math.round(a.low)}–${Math.ceil(a.high - 0.5)}`;
+const areaFill = (a, hot) => isKept(a) ? `rgba(51,140,237,${hot ? 0.75 : 0.5})` : `rgba(0,168,136,${(isStrong(a) ? 0.5 : 0.26) + (hot ? 0.25 : 0)})`;
+const shownAreas = (areas, on, strongOnly) => !on ? [] : areas.filter(a => !strongOnly || isStrong(a) || isKept(a));
+const areaAt = (areas, price) => areas.find(a => price >= a.low && price <= a.high) || null;
+// labels [{y, days, kept}] that fit without touching, most days first (kept ones before those):
+// zooming in brings the others back
+function fitLabels(items, gap, top, bottom) {
+    const out = [];
+    for (const it of [...items].sort((a, b) => b.kept - a.kept || b.days - a.days))
+        if (it.y >= top && it.y <= bottom && out.every(o => Math.abs(o.y - it.y) >= gap)) out.push(it);
+    return out;
+}
+const mdy = d => `${+d.slice(5, 7)}/${+d.slice(8, 10)}/${d.slice(2, 4)}`;
+// what the hover box says: the counts, then each kind's days, newest first
+function areaText(a, most = 4) {
+    const lines = [`${areaName(a)}${isKept(a) ? '  (kept)' : ''}`,
+                   `${a.days_year} days in the past year, ${a.days_60} in the last 60 sessions`];
+    for (const [kind, name] of [['high', 'Highs '], ['low', 'Lows  '], ['open', 'Opens '], ['close', 'Closes']]) {
+        const p = a.prices.filter(x => x.kind === kind).reverse();
+        if (p.length) lines.push(`${name} ${p.slice(0, most).map(x => `${mdy(x.day)} ${x.price.toFixed(1)}`).join(', ')}${p.length > most ? `, +${p.length - most} earlier` : ''}`);
+    }
+    return lines.join('\n');
+}
+// ── AREAS END ──
+
+const opt = Object.assign({ range: 250, areas: true, strong: false }, (() => {
+    try { return JSON.parse(localStorage.getItem('bigPicture')) || {}; } catch (_) { return {}; } })());
+const keep = () => { try { localStorage.setItem('bigPicture', JSON.stringify(opt)); } catch (_) {} };
+
+let bars = [], areas = [], asof = null, hot = null, chart, series, draw;
+
+// the areas across the whole chart behind the candles; their names and days on the right, in
+// front; for the area under the mouse, a dot at every price that is in it
+class AreaDraw {
+    constructor() {
+        const view = (z, go) => ({ zOrder: () => z, renderer: () => ({ draw: t => t.useMediaCoordinateSpace(({ context, mediaSize }) => this._chart && go(context, mediaSize)) }) });
+        this._views = [view('bottom', (c, s) => this._bands(c, s)), view('top', (c, s) => this._labels(c, s))];
+    }
+    attached({ chart, series, requestUpdate }) { this._chart = chart; this._series = series; this._req = requestUpdate; }
+    detached() { this._chart = null; }
+    updateAllViews() {}
+    paneViews() { return this._views; }
+    redraw() { this._req && this._req(); }
+    _bands(ctx, size) {
+        for (const a of shownAreas(areas, opt.areas, opt.strong)) {
+            const y1 = this._series.priceToCoordinate(a.high), y2 = this._series.priceToCoordinate(a.low);
+            if (y1 == null || y2 == null || y2 < 0 || y1 > size.height) continue;
+            ctx.fillStyle = areaFill(a, a === hot);
+            ctx.fillRect(0, y1, size.width, Math.max(1.5, y2 - y1));
+        }
+    }
+    _labels(ctx, size) {
+        if (hot) {
+            const ts = this._chart.timeScale();
+            ctx.fillStyle = '#ffb300'; ctx.strokeStyle = '#12121a'; ctx.lineWidth = 1;
+            for (const p of hot.prices) {
+                const x = ts.timeToCoordinate(p.day), y = this._series.priceToCoordinate(p.price);
+                if (x == null || y == null || x < 0 || x > size.width) continue;
+                ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+            }
+        }
+        const items = shownAreas(areas, opt.areas, opt.strong).map(a => ({ a, y: this._series.priceToCoordinate((a.low + a.high) / 2), days: a.days_year, kept: isKept(a) }));
+        ctx.font = "11px 'Courier New', monospace"; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+        for (const { a, y } of fitLabels(items.filter(i => i.y != null), 14, 6, size.height - 6)) {
+            const text = `${areaName(a)} · ${a.days_year}d`, w = ctx.measureText(text).width;
+            ctx.fillStyle = 'rgba(14,14,22,0.85)'; ctx.fillRect(size.width - w - 10, y - 7, w + 8, 14);
+            ctx.fillStyle = a === hot ? '#ffb300' : isStrong(a) || isKept(a) ? '#ffffff' : '#b4b4c4';
+            ctx.fillText(text, size.width - 6, y + 0.5);
+        }
+    }
+}
+
+function build() {
+    const L = window.LightweightCharts;
+    chart = L.createChart($('chart'), {
+        autoSize: true,
+        layout: { background: { type: 'solid', color: '#12121a' }, textColor: '#b4b4c4', fontFamily: "'Courier New', monospace", fontSize: 11 },
+        grid: { vertLines: { color: '#1a1a2a' }, horzLines: { visible: false } },
+        crosshair: { mode: L.CrosshairMode.Normal },
+        rightPriceScale: { borderColor: '#1e1e2e', scaleMargins: { top: 0.04, bottom: 0.04 } },
+        timeScale: { borderColor: '#1e1e2e', rightOffsetPixels: 128, minBarSpacing: 0.05 },
+    });
+    series = chart.addSeries(L.CandlestickSeries, { upColor: '#00ff88', downColor: '#ff4466', borderVisible: false,
+        wickUpColor: '#00ff88', wickDownColor: '#ff4466', priceLineColor: '#00d4ff', priceFormat: { type: 'price', precision: 2, minMove: 0.01 } });
+    draw = new AreaDraw();
+    series.attachPrimitive(draw);
+    chart.subscribeCrosshairMove(hover);
+}
+
+const candle = b => ({ time: b[0], open: b[1], high: b[2], low: b[3], close: b[4] });
+const f2 = v => v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function showRange(n) {
+    const count = n ? Math.min(n, bars.length) : bars.length, w = $('chart').clientWidth - chart.priceScale('right').width();
+    const room = 128 * count / Math.max(200, w - 128);          // the labels' width, in candles
+    chart.priceScale('right').applyOptions({ autoScale: true });
+    chart.timeScale().setVisibleLogicalRange({ from: bars.length - count - 0.5, to: bars.length - 0.5 + room });
+}
+
+function hover(p) {
+    const at = p && p.point && p.time ? bars.find(b => b[0] === p.time) : null;
+    showDay(at || bars[bars.length - 1]);
+    const price = p && p.point ? series.coordinateToPrice(p.point.y) : null;
+    const a = price == null ? null : areaAt(shownAreas(areas, opt.areas, opt.strong), price);
+    if (a !== hot) { hot = a; draw.redraw(); }
+    const tip = $('tip');
+    tip.style.display = a ? 'block' : 'none';
+    if (!a) return;
+    tip.textContent = areaText(a);
+    const W = $('box').clientWidth, H = $('box').clientHeight, x = p.point.x, y = p.point.y;
+    tip.style.left = Math.max(4, Math.min(x + 16, W - tip.offsetWidth - 8)) + 'px';
+    tip.style.top = (y + 18 + tip.offsetHeight > H ? Math.max(4, y - tip.offsetHeight - 14) : y + 18) + 'px';
+}
+
+function showDay(b) {
+    if (!b) return;
+    const [y, m, d] = b[0].split('-').map(Number), day = new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short', month: 'numeric', day: 'numeric', year: 'numeric' });
+    $('ohlc').textContent = `${day}   O ${f2(b[1])}   H ${f2(b[2])}   L ${f2(b[3])}   C ${f2(b[4])}   range ${(b[2] - b[3]).toFixed(1)}`;
+}
+
+function showSpot() {
+    const b = bars[bars.length - 1], prev = bars[bars.length - 2];
+    if (!b) return;
+    $('spot').textContent = f2(b[4]);
+    if (!prev) return;
+    const ch = b[4] - prev[4], el = $('change');
+    el.textContent = `${ch >= 0 ? '+' : '−'}${Math.abs(ch).toFixed(2)} (${ch >= 0 ? '+' : '−'}${Math.abs(100 * ch / prev[4]).toFixed(2)}%)`;
+    el.className = ch >= 0 ? 'up' : 'down';
+}
+
+function buttons() {
+    document.querySelectorAll('[data-range]').forEach(b => b.classList.toggle('active', +b.dataset.range === opt.range));
+    $('areas-btn').classList.toggle('active', opt.areas);
+    $('strong-btn').classList.toggle('active', opt.strong);
+}
+const note = () => { $('status').textContent = `${asof ? `areas as of ${mdy(asof)}` : 'no saved areas'} · daily candles`; };
+
+async function load(first) {
+    const res = await fetch('/api/big_picture/SPX');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const j = await res.json();
+    bars = j.bars; areas = j.areas ? j.areas.areas : []; asof = j.areas ? j.areas.asof : null; hot = null;
+    series.setData(bars.map(candle));
+    draw.redraw(); showSpot(); showDay(bars[bars.length - 1]); note();
+    $('msg').style.display = bars.length ? 'none' : 'flex';
+    if (!bars.length) $('msg').textContent = 'No daily candles saved yet.';
+    else if (first) showRange(opt.range);
+}
+
+let busy = false;
+async function tick() {
+    if (document.hidden || busy) return;
+    busy = true;
+    try {
+        if (!bars.length) { await load(true); return; }
+        const res = await fetch('/api/big_picture/SPX?last=1');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const j = await res.json(), last = bars[bars.length - 1][0];
+        // another list of areas, or a new day's first candle: load it all again
+        if (j.asof !== asof || (j.bar && j.bar[0] > last)) await load(false);
+        else if (j.bar && j.bar[0] === last) { bars[bars.length - 1] = j.bar; series.update(candle(j.bar)); showSpot(); }
+        note();
+    } catch (_) {
+        $('status').textContent = 'the server isn\'t answering, trying again';
+        if (!bars.length) $('msg').textContent = 'The dashboard server isn\'t answering yet. Trying again every few seconds.';
+    } finally { busy = false; }
+}
+
+$('ranges').addEventListener('click', e => {
+    const b = e.target.closest('[data-range]');
+    if (!b) return;
+    opt.range = +b.dataset.range; keep(); buttons();
+    if (bars.length) showRange(opt.range);
+});
+$('areas-btn').onclick = () => { opt.areas = !opt.areas; hot = null; keep(); buttons(); draw.redraw(); };
+$('strong-btn').onclick = () => { opt.strong = !opt.strong; hot = null; keep(); buttons(); draw.redraw(); };
+
+function wirePin() {
+    const api = window.pywebview && window.pywebview.api, b = $('pin-top');
+    if (!api || !api.toggle_on_top || b._wired) return;
+    b._wired = true;
+    const show = on => { b.classList.toggle('active', !!on); b.innerHTML = on ? '&#128204; ON TOP' : '&#128204; KEEP ON TOP'; };
+    b.style.display = '';
+    api.on_top().then(show);
+    b.onclick = () => api.toggle_on_top().then(show);
+}
+window.addEventListener('pywebviewready', wirePin);
+wirePin();
+
+buttons();
+build();
+tick();
+setInterval(tick, POLL_MS);
+document.addEventListener('visibilitychange', tick);
+</script>
+</body>
+</html>
