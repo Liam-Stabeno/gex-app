@@ -108,4 +108,25 @@ const early = frameBars([half, session('2026-12-28', T0, 5)], 60), later = frame
 [merged, news] = mergeToday(early, later);                                   // hours missed while the window was hidden
 assert.deepStrictEqual(merged, frameBars([half, whole], 60));
 assert.deepStrictEqual(news.length, 6);
+
+// ── wicks that stopped at old prices ──
+const WK = script.match(/\/\/ ── WICKS START[^\n]*\n([\s\S]*?)\/\/ ── WICKS END ──/)[1];
+const { wicksOf, oldPrices, wickTips, countIn, wickText } = new Function('mdy', WK + '\nreturn { wicksOf, oldPrices, wickTips, countIn, wickText };')(d => `${+d.slice(5, 7)}/${+d.slice(8, 10)}/${d.slice(2, 4)}`);
+assert.deepStrictEqual(wicksOf([0, 7417.5, 7421.9, 7414.9, 7414.9]), [['high', 7421.9]]);           // 12/28 15:30: 4.4 of 7 points
+assert.deepStrictEqual(wicksOf([0, 100, 104, 96, 100]), [['high', 104], ['low', 96]]);
+assert.deepStrictEqual(wicksOf([0, 100, 101.4, 100, 100]), []);                                      // under 1.5 points
+assert.deepStrictEqual(wicksOf([0, 100, 112, 100, 108]), []);                                        // 4 of 12: a third of the candle
+const dailyBars = [['2026-06-25', 7400, 7417.5, 7390, 7410], ['2026-11-09', 7422.2, 7500, 7422.2, 7480], ['2026-12-03', 7410, 7421.8, 7380, 7400], ['2026-12-28', 7395, 7422.6, 7379.1, 7419]];
+const met = oldPrices(dailyBars, 3, 7421.9);
+assert.deepStrictEqual(met.map(p => [p.day, p.kind]), [['2026-12-03', 'high'], ['2026-11-09', 'open'], ['2026-11-09', 'low']]);   // never the day's own
+assert.deepStrictEqual(oldPrices(dailyBars, 0, 7417.5), []);
+assert.strictEqual(oldPrices(Array.from({ length: 400 }, () => ['2026-01-01', 1, 9, 5, 7]), 400, 1).length, 320);                  // 320 sessions back
+assert.strictEqual(wickText('high', 7421.9, met, 2), 'Wick up to 7421.90, stopped at 3 old prices\n12/3/26 high 7421.80\n11/9/26 open 7422.20\n+1 earlier');
+const tips = wickTips([['d1', 0, [[0, 100, 104, 96, 100], [1, 100, 101, 100, 101]]], ['d2', 0, [[0, 100, 103, 100, 100.5]]]]);
+assert.deepStrictEqual(tips, [96, 103, 104]);
+assert.deepStrictEqual([countIn(tips, 103, 104), countIn(tips, 96, 103), countIn(tips, 97, 102), countIn([], 1, 2)], [2, 2, 0, 0]);
+// areas by wicks; before the candles are here, by landings
+const wicked = [{ ...long, wicks: 12, wicks_since: '2026-01-26' }, { ...light, wicks: 30, wicks_since: '2026-01-26' }];
+assert.deepStrictEqual(wicked.map(a => [strengthText(a, 'wicks'), weight(a, wicked, 'wicks')]), [['12w', 0], ['30w', 1]]);
+assert.strictEqual(strengthText(long, 'wicks'), '×9');
 console.log('big picture: ok');

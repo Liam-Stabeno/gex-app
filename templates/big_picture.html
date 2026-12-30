@@ -41,9 +41,10 @@
         <button class="btn" data-range="5">1W</button><button class="btn" data-range="21">1M</button><button class="btn" data-range="63">3M</button><button class="btn" data-range="126">6M</button><button class="btn" data-range="250">1Y</button><button class="btn" data-range="500">2Y</button><button class="btn" data-range="0">ALL</button></span>
     <span class="grp">
         <button class="btn" id="areas-btn" title="Show or hide the areas where the open, high, low and close of different days line up">AREAS</button>
-        <button class="btn" id="strong-btn" title="Only the 15 strongest areas">TOP 15 ONLY</button></span>
-    <span class="grp" id="by" title="What makes an area strong: how long price spent inside it, or how many opens, highs, lows and closes landed in it">
-        <button class="btn" data-by="time">BY TIME</button><button class="btn" data-by="landings">BY LANDINGS</button></span>
+        <button class="btn" id="strong-btn" title="Only the 15 strongest areas">TOP 15</button>
+        <button class="btn" id="wick-btn" title="An arrow on every wick that stopped where at least 3 opens, highs, lows or closes of the 320 sessions before landed, within 1.5 points. The wick is 40% of its candle or more, and 1.5 points or more. Point at one to see the old prices. Tested on 637 days: price moved away from these wicks no more often than from wicks at made-up prices.">WICKS</button></span>
+    <span class="grp" id="by" title="What makes an area strong: how long price spent inside it, or how many opens, highs, lows and closes landed in it, or how many 15 minute wicks ended in it">
+        <button class="btn" data-by="time">BY TIME</button><button class="btn" data-by="landings">BY LANDINGS</button><button class="btn" data-by="wicks">BY WICKS</button></span>
     <button class="btn" id="clock-btn" title="Show times in Eastern (24-hour) or Pacific (12-hour), here and on the dashboard"></button>
     <button class="btn" id="pin-top" style="display:none" title="Keep this window above every other window">&#128204; KEEP ON TOP</button>
     <span id="status">loading…</span>
@@ -61,11 +62,12 @@ const $ = id => document.getElementById(id);
 
 // ── AREAS START (tests/big_picture.test.js) ──
 const TOP = 15;
-// what ranks an area: the hours price spent inside it, or how many opens, highs, lows and
-// closes landed in it (all an older list has)
+// what ranks an area: the hours price spent inside it, how many 15 minute wicks ended in it, or
+// how many opens, highs, lows and closes landed in it (all an older list has)
 const landings = a => a.prices.length;
-const strength = (a, by) => by === 'time' && a.hours != null ? a.hours : landings(a);
-const strengthText = (a, by) => by === 'time' && a.hours != null ? `${a.hours.toFixed(1)}h` : `×${landings(a)}`;
+const measure = (a, by) => by === 'time' && a.hours != null ? 'time' : by === 'wicks' && a.wicks != null ? 'wicks' : 'landings';
+const strength = (a, by) => ({ time: a.hours, wicks: a.wicks, landings: landings(a) })[measure(a, by)];
+const strengthText = (a, by) => ({ time: () => `${a.hours.toFixed(1)}h`, wicks: () => `${a.wicks}w`, landings: () => `×${landings(a)}` })[measure(a, by)]();
 // 0 for the weakest area on the list, 1 for the strongest
 function weight(a, areas, by) {
     const n = areas.map(x => strength(x, by)), lo = Math.min(...n), hi = Math.max(...n);
@@ -109,6 +111,7 @@ function areaText(a, most = 4) {
     const lines = [`${a.low.toFixed(2)} to ${a.high.toFixed(2)}`];
     if (a.hours != null) lines.push(`Price spent ${a.hours.toFixed(1)} hours here, ${a.hours_60.toFixed(1)} of them in the last 60 sessions${a.today >= 1 / 120 ? `, ${Math.round(a.today * 60)} minutes today` : ''}`);
     lines.push(`${landings(a)} landings on ${new Set(a.prices.map(p => p.day)).size} days, ${a.days_60} of those days in the last 60 sessions`);
+    if (a.wicks != null) lines.push(`${a.wicks} wicks ended here since ${mdy(a.wicks_since)} (15 minute candles)`);
     for (const [kind, name] of [['high', 'Highs '], ['low', 'Lows  '], ['open', 'Opens '], ['close', 'Closes']]) {
         const p = a.prices.filter(x => x.kind === kind).reverse();
         if (p.length) lines.push(`${name} ${p.slice(0, most).map(x => `${mdy(x.day)} ${x.price.toFixed(1)}`).join(', ')}${p.length > most ? `, +${p.length - most} earlier` : ''}`);
@@ -116,6 +119,36 @@ function areaText(a, most = 4) {
     return lines.join('\n');
 }
 // ── AREAS END ──
+
+// ── WICKS START (tests/big_picture.test.js) ──
+// a wick counts from 40% of its candle and 1.5 points up; it stopped at old prices when 3 or
+// more opens, highs, lows and closes of the 320 sessions before its day are within 1.5 points
+const WICK = { share: 0.4, points: 1.5, reach: 1.5, prices: 3, back: 320 };
+// a candle's wicks, [time, o, h, l, c] -> [['high', tip], ['low', tip]], those long enough
+function wicksOf(b) {
+    const body = [Math.max(b[1], b[4]), Math.min(b[1], b[4])], long = size => size >= WICK.points && size >= WICK.share * (b[2] - b[3]);
+    return [...(long(b[2] - body[0]) ? [['high', b[2]]] : []), ...(long(body[1] - b[3]) ? [['low', b[3]]] : [])];
+}
+// the opens, highs, lows and closes near a price in the sessions before the i-th, newest first
+function oldPrices(daily, i, price) {
+    const out = [];
+    for (let k = i - 1; k >= Math.max(0, i - WICK.back); k--)
+        ['open', 'high', 'low', 'close'].forEach((kind, j) => {
+            if (Math.abs(daily[k][j + 1] - price) <= WICK.reach) out.push({ day: daily[k][0], kind, price: daily[k][j + 1] });
+        });
+    return out;
+}
+// where the wicks of 15 minute sessions ended, sorted
+const wickTips = sessions => sessions.flatMap(s => s[2].flatMap(b => wicksOf(b).map(w => w[1]))).sort((x, y) => x - y);
+function countIn(sorted, low, high) {
+    const upTo = v => { let a = 0, b = sorted.length; while (a < b) { const m = (a + b) >> 1; if (sorted[m] <= v) a = m + 1; else b = m; } return a; };
+    return upTo(high) - upTo(low - 1e-9);
+}
+function wickText(side, tip, old, most = 4) {
+    return `Wick ${side === 'high' ? 'up' : 'down'} to ${tip.toFixed(2)}, stopped at ${old.length} old prices\n`
+        + old.slice(0, most).map(p => `${mdy(p.day)} ${p.kind} ${p.price.toFixed(2)}`).join('\n') + (old.length > most ? `\n+${old.length - most} earlier` : '');
+}
+// ── WICKS END ──
 
 // ── FRAMES START (tests/big_picture.test.js) ──
 const STEP_MIN = 15;      // the server's intraday candles; the longer ones are added up from them
@@ -163,7 +196,7 @@ function mergeToday(bars, today) {
 const FRAME_NAMES = { 0: 'daily', 240: '4 hour', 60: '1 hour', 30: '30 minute', 15: '15 minute' };
 // each candle size keeps its own range; these are the ranges it starts with
 const RANGES = { 0: 250, 240: 126, 60: 21, 30: 21, 15: 5 };
-const opt = Object.assign({ frame: 0, areas: true, strong: false, by: 'time' }, (() => {
+const opt = Object.assign({ frame: 0, areas: true, strong: false, wicks: true, by: 'time' }, (() => {
     try { return JSON.parse(localStorage.getItem('bigPicture')) || {}; } catch (_) { return {}; } })());
 if (!(opt.frame in FRAME_NAMES)) opt.frame = 0;
 opt.ranges = { ...RANGES, ...(opt.range != null ? { 0: opt.range } : {}), ...opt.ranges };
@@ -204,7 +237,20 @@ class AreaDraw {
             if (a === hot) { ctx.fillStyle = '#ffb300'; ctx.fillRect(0, top - 1, size.width, 1); ctx.fillRect(0, top + h, size.width, 1); }
         }
     }
+    // an arrow at each wick that stopped at old prices, pointing back the way price went
+    _wicks(ctx, size) {
+        const ts = this._chart.timeScale(), r = ts.getVisibleLogicalRange();
+        if (!opt.wicks || !r || size.width / (r.to - r.from) < 3) return;           // too zoomed out to tell candles apart
+        ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#12121a'; ctx.lineWidth = 1;
+        for (let i = Math.max(0, Math.floor(r.from)); i <= Math.min(bars.length - 1, Math.ceil(r.to)); i++)
+            for (const [side, tip] of marksOf(bars[i])) {
+                const x = ts.timeToCoordinate(bars[i][0]), y = this._series.priceToCoordinate(tip), up = side === 'high' ? -1 : 1;
+                if (x == null || y == null) continue;
+                ctx.beginPath(); ctx.moveTo(x, y + up * 3); ctx.lineTo(x - 4.5, y + up * 10); ctx.lineTo(x + 4.5, y + up * 10); ctx.closePath(); ctx.stroke(); ctx.fill();
+            }
+    }
     _labels(ctx, size) {
+        this._wicks(ctx, size);
         if (hot) {
             const ts = this._chart.timeScale();
             ctx.fillStyle = '#ffb300'; ctx.strokeStyle = '#12121a'; ctx.lineWidth = 1;
@@ -259,6 +305,19 @@ function showRange() {
     chart.timeScale().setVisibleLogicalRange({ from: bars.length - count - 0.5, to: bars.length - 0.5 + room });
 }
 
+// a candle's wicks that stopped at old prices: [[side, tip, old prices], ...], worked out once
+let marks = new Map(), dayAt = new Map();
+function marksOf(b) {
+    const key = `${b[0]}|${b[2]}|${b[3]}|${b[4]}`;
+    if (!marks.has(key)) {
+        if (marks.size > 5000) marks = new Map();                        // the live candle is a new one every second
+        if (dayAt.size !== daily.length) { dayAt = new Map(daily.map((d, i) => [d[0], i])); marks = new Map(); }
+        const i = dayAt.get(dayOf(b));
+        marks.set(key, i == null ? [] : wicksOf(b).map(([side, tip]) => [side, tip, oldPrices(daily, i, tip)]).filter(m => m[2].length >= WICK.prices));
+    }
+    return marks.get(key);
+}
+
 let onCandle = false;                     // the mouse is on a candle: the line on top stays on it
 function hover(p) {
     const at = p && p.point && p.time ? byTime.get(p.time) : null;
@@ -267,14 +326,19 @@ function hover(p) {
     const price = p && p.point ? series.coordinateToPrice(p.point.y) : null;
     const a = price == null ? null : areaAt(shownAreas(areas, opt.areas, opt.strong, opt.by), price, Math.abs(series.coordinateToPrice(0) - series.coordinateToPrice(4)));
     if (a !== hot) { hot = a; draw.redraw(); }
+    const wick = at && opt.wicks ? marksOf(at).find(m => Math.abs(series.priceToCoordinate(m[1]) + (m[0] === 'high' ? -6 : 6) - p.point.y) <= 12) : null;
     const tip = $('tip');
-    tip.style.display = a ? 'block' : 'none';
-    if (!a) return;
-    tip.textContent = areaText(a);
+    hotWick = wick ? wickText(...wick) : '';
+    tip.style.display = a || wick ? 'block' : 'none';
+    if (!a && !wick) return;
+    tip.textContent = tipText();
     const W = $('box').clientWidth, H = $('box').clientHeight, x = p.point.x, y = p.point.y;
     tip.style.left = Math.max(4, Math.min(x + 16, W - tip.offsetWidth - 8)) + 'px';
     tip.style.top = (y + 18 + tip.offsetHeight > H ? Math.max(4, y - tip.offsetHeight - 14) : y + 18) + 'px';
 }
+
+let hotWick = '';
+const tipText = () => [hotWick, hot ? areaText(hot) : ''].filter(Boolean).join('\n\n');
 
 function showDay(b) {
     if (!b) return;
@@ -299,16 +363,18 @@ function buttons() {
     $('clock-btn').style.display = opt.frame ? '' : 'none';               // a daily candle has no time of day
     $('areas-btn').classList.toggle('active', opt.areas);
     $('strong-btn').classList.toggle('active', opt.strong);
+    $('wick-btn').classList.toggle('active', opt.wicks);
     document.querySelectorAll('[data-by]').forEach(b => b.classList.toggle('active', b.dataset.by === opt.by));
 }
-const note = () => { $('status').textContent = `${asof ? `areas as of ${mdy(asof)}${areas !== saved ? ' + today so far' : ''}` : 'no saved areas'} · ${FRAME_NAMES[opt.frame]} candles${bars.length ? ` since ${mdy(dayOf(bars[0]))}` : ''}`; };
+const note = () => { $('status').textContent = `${asof ? `areas as of ${mdy(asof)}${todayIn ? ' + today so far' : ''}` : 'no saved areas'} · ${FRAME_NAMES[opt.frame]} candles${bars.length ? ` since ${mdy(dayOf(bars[0]))}` : ''}`; };
 
 // the scale at the top: the list's weakest and strongest, in the bands' own shades
 let since = null;
 function legend() {
     const order = [...areas].sort((a, b) => strength(a, opt.by) - strength(b, opt.by)), ago = since ? ` since ${mdy(since)}` : '';
     $('scale').innerHTML = !order.length ? '' : `${strengthText(order[0], opt.by)}<i style="width:90px;background:linear-gradient(90deg,${[0, 0.25, 0.5, 0.75, 1].map(areaFill).join(',')})"></i>${strengthText(order[order.length - 1], opt.by)}`;
-    $('since').textContent = !order.length ? '' : opt.by === 'time' && order[0].hours != null ? `hours price spent there${ago} · ` : `× opens, highs, lows and closes that landed there${ago} · `;
+    $('since').textContent = !order.length ? '' : { time: `hours price spent there${ago} · `, landings: `× opens, highs, lows and closes that landed there${ago} · `,
+        wicks: `w = 15 minute wicks that ended there since ${mdy(order[0].wicks_since || '2000-01-01')} · ` }[measure(order[0], opt.by)];
 }
 
 async function get(query) {
@@ -339,10 +405,12 @@ function setBars(fit) {
 }
 
 async function load(first) {
-    const [j, days] = await Promise.all([get(''), opt.frame || sessions ? get('?intraday=1') : null]);
+    const [j, days] = await Promise.all([get(''), opt.frame || sessions || opt.by === 'wicks' ? get('?intraday=1') : null]);
     daily = j.bars; saved = areas = j.areas ? j.areas.areas : []; todayKey = ''; asof = j.areas ? j.areas.asof : null;
-    since = j.areas && j.areas.windows ? j.areas.windows.longest : null; legend();
+    since = j.areas && j.areas.windows ? j.areas.windows.longest : null;
     if (days) sessions = days;
+    marks = new Map();
+    updateAreas(null);
     setBars(first);
 }
 
@@ -354,21 +422,25 @@ async function setFrame(min) {
         $('status').textContent = 'loading…';
         try { const days = await get('?intraday=1'); sessions = sessions || days; }
         catch (_) { $('status').textContent = 'the server isn\'t answering, trying again'; return; }
+        updateAreas(todayIn);
         if (opt.frame !== min) return;
     }
     setBars(true);
 }
 
-// what today has added to the areas so far (saved: the list as it is on disk)
-let todayKey = '';
+// the areas as saved on disk, with what today has added so far and, once the 15 minute candles
+// are here, the wicks that ended in each
+let todayKey = '', todayIn = null, past = { n: 0, tips: [] };
 function updateAreas(today) {
-    const key = JSON.stringify(today || null);
+    const last = sessions && sessions.length ? wickTips(sessions.slice(-1)) : null, key = JSON.stringify([today || null, last]);
     if (key === todayKey) return;
-    todayKey = key;
+    todayKey = key; todayIn = today || null;
+    if (last && past.n !== sessions.length) past = { n: sessions.length, tips: wickTips(sessions.slice(0, -1)) };
     const at = areas.indexOf(hot);
     areas = withToday(saved, today);
+    if (last) areas = areas.map(a => ({ ...a, wicks: countIn(past.tips, a.low, a.high) + countIn(last, a.low, a.high), wicks_since: sessions[0][0] }));
     hot = at >= 0 ? areas[at] : null;
-    if (hot) $('tip').textContent = areaText(hot);
+    if (hot || hotWick) $('tip').textContent = tipText();
     legend(); draw.redraw();
 }
 
@@ -424,8 +496,12 @@ window.addEventListener('storage', e => { if (e.key === 'clock' && readClock() !
 $('areas-btn').onclick = () => { opt.areas = !opt.areas; hot = null; keep(); buttons(); draw.redraw(); };
 $('by').addEventListener('click', e => {
     const b = e.target.closest('[data-by]');
-    if (b) { opt.by = b.dataset.by; hot = null; keep(); buttons(); legend(); draw.redraw(); }
+    if (!b) return;
+    opt.by = b.dataset.by; hot = null; keep(); buttons(); legend(); draw.redraw();
+    if (opt.by === 'wicks' && !sessions && daily.length)                  // on daily candles they aren't here yet
+        get('?intraday=1').then(days => { sessions = sessions || days; updateAreas(todayIn); }, () => {});
 });
+$('wick-btn').onclick = () => { opt.wicks = !opt.wicks; keep(); buttons(); draw.redraw(); };
 $('strong-btn').onclick = () => { opt.strong = !opt.strong; hot = null; keep(); buttons(); draw.redraw(); };
 
 function wirePin() {
