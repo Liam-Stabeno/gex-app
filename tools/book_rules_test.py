@@ -8,6 +8,11 @@ Each was written down before any result was seen, as its book states it:
   60% move    price 60% of yesterday's range away from the open stays that way (Hill, Pruitt & Hill)
   stretch     price goes further from the open than the 10-day average of its smaller side (Crabel's
               opening range breakout), on every day and after a narrow or inside day: with it
+  ORB         his own rules (read from the scan): the first 10 minutes' high / low plus the stretch, the
+              first side to trade; after an inside day that is also the narrowest of 4, an NR7 or a
+              hook day; an entry by 10:00 against a later one
+  ACD         the first 15 minutes' high / low plus an A value (2.00 S&P points in 2001: 0.148%), held
+              for half of the 15 minutes; also when it went through the daily pivot range (Fisher)
   range used  the day's range reaches the 14-day ATR: the move is spent, fade it (Person and others)
   first bars  the first 5 / 30 min say the rest of the hour / day
   pivots      P, R1, S1, R2, S2 turn price (Carter, Ochoa), against the same levels moved
@@ -172,6 +177,32 @@ def battery(days, z, tick=None, quiet=True) -> tuple:
             wide = H[d - 7:d] - L[d - 7:d]
             if wide[-1] == wide.min() or (H[d - 1] < H[d - 2] and L[d - 1] > L[d - 2]):
                 ev.setdefault('the same after an NR7 or inside day', []).append(x)
+    A = LEVEL * np.log(1 + 2 / 1350)
+    for d in range(11, n):
+        st, wide = small[d - 10:d].mean(), H[d - 7:d] - L[d - 7:d]
+        up, dn = h[d, 10:] >= h[d, :10].max() + st, lo[d, 10:] <= lo[d, :10].min() - st
+        i = np.flatnonzero(up | dn)
+        if len(i) and up[i[0]] != dn[i[0]]:
+            x = (d, i[0] + 10, 1 if up[i[0]] else -1)
+            y, z_ = d - 1, d - 2
+            hook = (O[y] > H[z_] and C[y] < C[z_] or O[y] < L[z_] and C[y] > C[z_]) and wide[-1] < wide[-2]
+            names = ['ORB: first side past the stretch', 'ORB by 10:00' if x[1] < 30 else 'ORB after 10:00']
+            if H[y] < H[z_] and L[y] > L[z_] and wide[-1] == wide[-4:].min():
+                names.append('ORB after an inside day, narrowest of 4')
+            names += ['ORB after an NR7'] * bool(wide[-1] == wide.min()) + ['ORB after a hook day'] * bool(hook)
+            for k in names:
+                ev.setdefault(k, []).append(x)
+        top, low = h[d, :15].max() + A, lo[d, :15].min() - A
+        run = lambda on: np.flatnonzero(np.convolve(on, np.ones(8), 'valid') == 8)          # noqa: E731
+        a, b = run(c[d, 15:] >= top), run(c[d, 15:] <= low)
+        if len(a) or len(b):
+            s_ = 1 if len(a) and (not len(b) or a[0] < b[0]) else -1
+            m_ = 15 + 7 + (a if s_ > 0 else b)[0]
+            ev.setdefault('ACD: A up / A down', []).append((d, m_, s_))
+            p_, q_ = (H[d - 1] + L[d - 1] + C[d - 1]) / 3, (H[d - 1] + L[d - 1]) / 2
+            p_lo, p_hi = p_ - abs(p_ - q_), p_ + abs(p_ - q_)
+            if (lo[d, :15].min() <= p_lo and top >= p_hi) if s_ > 0 else (h[d, :15].max() >= p_hi and low <= p_lo):
+                ev.setdefault('ACD through the pivot range', []).append((d, m_, s_))
     for name, x in ev.items():
         score(name, *zip(*x), (30, 60, None))
     q = np.arange(n)

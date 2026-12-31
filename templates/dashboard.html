@@ -1124,6 +1124,9 @@
                     <button class="tf-btn" data-zone="full" title="Net GEX at each strike, every listed expiration: All plus the ones past 30 days (from the full chain, saved every 15 min; from 2026-10-15)">Full</button>
                     </span>
                     <button class="tf-btn" data-zone="off">Off</button>
+                    <span title="What the heatmap's brightness is measured against. All days: one scale, up to the biggest strike on record, so days compare when you zoom out. This day: each day's own biggest strike is the brightest, to see the detail of a quiet one.">SHADE</span>
+                    <button class="tf-btn" data-shade="all">All days</button>
+                    <button class="tf-btn" data-shade="day">This day</button>
                     <button class="tf-btn" id="zone-info-btn" title="Show / hide the key, the ES volume key and the gamma levels bar">Info</button>
                     <button class="tf-btn" id="label-guide-btn" title="Show / hide what each level label on the chart means">Labels</button>
                     <span title="Level lines (walls, pins, flip, support / resist, trapdoor / squeeze): History = how each moved through the day, Now = one flat line at the current level, Off = none. Always behind the candles.">LINES</span>
@@ -1169,8 +1172,8 @@
                 </div>
                 <div id="zone-info-${symbol}">
                 <div class="zone-bar">
-                    <span title="Brighter = bigger GEX at that strike, scaled to the day's biggest (linear). Faint bands slow price only a little."><span class="zone-swatch" style="width:26px;background:linear-gradient(90deg, rgba(0,110,70,0.2), rgba(90,245,175,0.75))"></span> positive gamma: dealers lean against moves, price <b style="color:#00c878">slows / sticks</b> (brighter = stronger)</span>
-                    <span title="Brighter = bigger negative GEX at that strike, scaled to the day's biggest (linear)."><span class="zone-swatch" style="width:26px;background:linear-gradient(90deg, rgba(140,25,40,0.3), rgba(255,105,120,0.75))"></span> negative gamma: dealers chase moves, price <b style="color:#ff3c50">speeds up</b></span>
+                    <span title="Brighter = bigger GEX at that strike, with SHADE on All days on one scale for every day and view, so you can compare days: from about $0.2B (faintest) to $40B (brightest, the most on record) per 1% move, each doubling the same step brighter. On This day, against that day's own biggest strike. Faint bands slow price only a little."><span class="zone-swatch" style="width:26px;background:linear-gradient(90deg, rgba(0,110,70,0.2), rgba(90,245,175,0.75))"></span> positive gamma: dealers lean against moves, price <b style="color:#00c878">slows / sticks</b> (brighter = stronger)</span>
+                    <span title="Brighter = bigger negative GEX at that strike, with SHADE on All days on one scale for every day and view, so you can compare days: from about $0.2B (faintest) to $40B (brightest, the most on record) per 1% move, each doubling the same step brighter. On This day, against that day's own biggest strike."><span class="zone-swatch" style="width:26px;background:linear-gradient(90deg, rgba(140,25,40,0.3), rgba(255,105,120,0.75))"></span> negative gamma: dealers chase moves, price <b style="color:#ff3c50">speeds up</b></span>
                     <span title="The 3 biggest strikes in each snapshot, by rank, for as long as they stay in the top 3."><span class="zone-swatch" style="background:linear-gradient(90deg, #ffd700 33%, #c9ccd6 33% 66%, #cd7f32 66%)"></span> walls: 3 strongest strikes, gold / silver / bronze (Medals)</span>
                     <span title="Strikes with almost no gamma (under 5% of the day's biggest) in the latest snapshot, drawn from there to the right edge. Nothing slows price there, so it tends to move through quickly. Listed as 'Air' in the levels bar."><span class="zone-swatch" style="background:repeating-linear-gradient(135deg, rgba(200,200,220,0.55) 0 1px, transparent 1px 4px);border:1px solid #333"></span> hatched: air pocket, price moves through fast</span>
                 </div>
@@ -1213,6 +1216,10 @@
             div.querySelectorAll('[data-lines]').forEach(btn => {
                 btn.classList.toggle('active', btn.dataset.lines === _linesMode);
                 btn.addEventListener('click', e => { e.stopPropagation(); setLinesMode(btn.dataset.lines); });
+            });
+            div.querySelectorAll('[data-shade]').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.shade === _zoneShade);
+                btn.addEventListener('click', e => { e.stopPropagation(); setZoneShade(btn.dataset.shade); });
             });
             div.querySelectorAll('[data-walls]').forEach(btn => {
                 btn.classList.toggle('active', btn.dataset.walls === _wallStyle);
@@ -1514,10 +1521,14 @@
         // snapshots in data/gex_grid_*.jsonl (about one a minute), then the live columns
         // from the stream for the minutes after them; the last one runs to the right edge.
         // The live chart also shows the past session it has candles for.
-        // Heatmap cell colour: brighter = bigger |GEX|. Opacity AND colour both rise with
-        // r = |GEX| / that day's biggest (linear, so strength still reads true): small
-        // strikes are a faint dark green / red, the biggest glow neon. Negative zones keep
-        // a floor so any acceleration zone stays visible. 64 steps, built once.
+        // Heatmap cell colour: brighter = bigger |GEX|, opacity and colour both. One scale for
+        // every day and view, so days compare when zoomed out: from ZONE_LOW (not drawn) to the
+        // biggest strike on record. By multiples, not amounts: a day's biggest strike ran from
+        // $0.03B to $0.54B per point over the 49 days to 12/31/2026, and is about $0.02B until the
+        // last hours, which an even scale would leave black. Each doubling is the same step
+        // brighter. Negative zones keep a floor so any acceleration zone stays visible.
+        const ZONE_LOW = 3e6, ZONE_TOP = 550e6;                  // $ per 1 point of SPX
+        const zoneSize = g => Math.min(1, Math.max(0, Math.log(Math.abs(g) / ZONE_LOW) / Math.log(ZONE_TOP / ZONE_LOW)));
         const ZONE_STEPS = 64;
         const _zoneStyles = { pos: [], neg: [] };
         for (let s = 0; s <= ZONE_STEPS; s++) {
@@ -1554,6 +1565,9 @@
                 this._buildLive(); this._req && this._req();
             }
             setWallStyle(style) { this._wallStyle = style; this._req && this._req(); }
+            // 'all': one scale for every day (zoneSize). 'day': against each day's own biggest strike,
+            // in even steps, nothing under 3% of it
+            setShade(shade) { this._shade = shade; this._req && this._req(); }
             // every strike's GEX now (the newest column: live where the stream has the
             // strike, else the latest snapshot): [{strike, gex}]
             currentValues() {
@@ -1607,9 +1621,9 @@
             setData(data, mode) {
                 this._data = data; this._mode = mode;
                 const cols = (data && data[mode]) || [];
-                // one linear scale per day (data.day: each column's day, when several are
-                // joined), so loading past days doesn't change how today reads. A loop:
-                // spreading ~70k values into Math.max can overflow the call stack.
+                // each day's biggest |GEX|, for setShade('day') (data.day: each column's day, when
+                // several are joined). A loop: spreading ~70k values into Math.max can overflow
+                // the call stack.
                 const dayOf = c => (data.day ? data.day[c] : 0), maxes = [];
                 cols.forEach((col, c) => {
                     let m = maxes[dayOf(c)] || 1;
@@ -1632,19 +1646,18 @@
                 const ts = this._chart.timeScale(), series = this._series;
                 const bucket = this._bucketSec();
                 const at = t => ts.timeToCoordinate(Math.floor(t / bucket) * bucket);
-                // the snapshots, then the live columns after them (on the latest snapshot's
-                // scale). A later column at the same x (a bigger timeframe's bucket) wins it.
-                const L = this._liveDraw, nSnap = snaps.length;
+                // the snapshots, then the live columns after them (in 'day' shade on the latest
+                // snapshot's scale). A later column at the same x (a bigger timeframe's bucket) wins it.
+                const L = this._liveDraw, byDay = this._shade === 'day';
                 const cols = L ? snaps.concat(L.cols) : snaps;
                 const xs = d.times.map(at).concat(L ? L.times.map(at) : []);
-                const colMax = c => this._colMax[Math.min(c, nSnap - 1)];
                 const ks = d.strikes;
                 target.useBitmapCoordinateSpace(({ context: ctx, bitmapSize, horizontalPixelRatio: hr, verticalPixelRatio: vr }) => {
                     const edge = bitmapSize.width;                 // the newest column runs to here
                     const fill = (x0, w, i, g, max) => {
                         if (!g) return;
-                        const r = Math.abs(g) / max;
-                        if (r < 0.03) return;                      // too small to matter
+                        const r = byDay ? Math.abs(g) / max : zoneSize(g);
+                        if (byDay ? r < 0.03 : r <= 0) return;     // too small to matter
                         const y = cells[i];
                         if (!y) return;
                         ctx.fillStyle = zoneStyle(g > 0, r);
@@ -1666,7 +1679,7 @@
                         const x1 = Math.min(edge, xEnd == null ? edge : Math.round(xEnd * hr));
                         if (x1 <= 0 || x0 >= bitmapSize.width || x1 <= x0) continue;   // off screen
                         const w  = Math.max(1, x1 - x0);
-                        for (let i = 0; i < ks.length; i++) fill(x0, w, i, cols[c][i], colMax(c));
+                        for (let i = 0; i < ks.length; i++) fill(x0, w, i, cols[c][i], this._colMax[Math.min(c, snaps.length - 1)]);
                     }
 
                     // "now" divider at the latest candle while the stream is live (the column
@@ -1797,6 +1810,15 @@
         // on the price axis (live values where there are any).
         const MEDAL_COLORS = ['#ffd700', '#c9ccd6', '#cd7f32'];
         const MEDAL_NAMES  = ['GOLD', 'SILVER', 'BRONZE'];
+        let _zoneShade = 'all';                  // the SHADE buttons: 'all' days on one scale, or each 'day' on its own
+        try { if (localStorage.getItem('zoneShade') === 'day') _zoneShade = 'day'; } catch (_) {}
+        function setZoneShade(shade) {
+            _zoneShade = shade;
+            try { localStorage.setItem('zoneShade', shade); } catch (_) {}
+            document.querySelectorAll('[data-shade]').forEach(b => b.classList.toggle('active', b.dataset.shade === shade));
+            priceCharts.SPX?.zones?.setShade(shade);
+        }
+
         let _wallStyle = 'medals';
         try { if (localStorage.getItem('wallStyle') === 'off') _wallStyle = 'off'; } catch (_) {}   // an old 'boxes' → medals
         let _medalLines = [];          // the axis labels, on the candle series
@@ -4444,6 +4466,7 @@
                     fetchEsVolume();
                     priceCharts.SPX.zones = new GammaZones(() => (selectedTF.SPX || 1) * 60);
                     priceCharts.SPX.zones.setWallStyle(_wallStyle);
+                    priceCharts.SPX.zones.setShade(_zoneShade);
                     candleSeries.attachPrimitive(priceCharts.SPX.zones);
                     // over the heatmap, behind the candles; the info box on top, clear of the level labels at the right
                     for (const [k, d] of [['satyAtr', new SatyAtr()], ['satyRibbon', new SatyRibbon()], ['satyInfo', new PaneBadges('', 104)]])

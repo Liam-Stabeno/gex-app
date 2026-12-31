@@ -9,6 +9,10 @@ what the same measure says without the rule:
               Against buying ANY other day above the 200 average with the same way out
   VIX         5% under its 10-day average: the next 5 days lose; 5% over: they gain (Connors)
   narrow      NR4, NR7, inside day: the next day is bigger (Crabel, Raschke)
+  open        how often the day closes past a move from the open once it was made, S&P 1982-88: his table
+              (Crabel), then the trade: in at that move, out at the close, on any day and after a
+              narrow, inside or hook day
+  pivot range a narrow daily pivot range after a day of usual size: a bigger next day (Fisher)
   expiration  the morning of monthly expiration is marked up 85% of the time; the week is strong
   pinning     the close sits near a big strike: 25s, 50s, 100s
 
@@ -121,6 +125,33 @@ def main():
         v = beyond[on] - beyond[ok].mean()
         B.days(f'{name}: the next range is bigger', v, int(on.sum()))
         print(f'      next range {ratio[on].mean():.2f}x the 20-day average; after any day {ratio[ok].mean():.2f}x')
+
+    w_ = 2 * ((h + lo + c) / 3 - (h + lo) / 2).abs() / tr
+    usual_size = (tr / tr.rolling(20).mean()).between(.8, 1.2)
+    on = usual_size & (w_ <= w_[usual_size].quantile(.2)) & ok
+    B.days('narrow pivot range after a usual day: bigger', beyond[on] - beyond[ok].mean(), int(on.sum()))
+    print(f'      next range {ratio[on].mean():.2f}x the 20-day average; after any usual day {ratio[usual_size & ok].mean():.2f}x')
+
+    B.section('moves from the open: SPY')
+    s0 = spy[(spy.high >= spy[['open', 'close']].max(axis=1)) & (spy.low <= spy[['open', 'close']].min(axis=1))]
+    book = {(.8, 1): (76, 68, 55), (1.6, 1): (88, 79, 58), (3, 1): (93, 86, 63), (6, 1): (92, 88, 65),
+            (.8, -1): (73, 64, 49), (1.6, -1): (84, 72, 49), (3, -1): (91, 76, 49), (6, -1): (98, 89, 55)}
+    sh, sl = s0.high.shift(), s0.low.shift()
+    ry = (s0.high - s0.low).shift()
+    inside = (sh < s0.high.shift(2)) & (sl > s0.low.shift(2))
+    nr = lambda k: ry == ry.rolling(k).min()                                           # noqa: E731
+    so1, sc1, sc2 = s0.open.shift(), s0.close.shift(), s0.close.shift(2)
+    hook = ((so1 > s0.high.shift(2)) & (sc1 < sc2) | (so1 < s0.low.shift(2)) & (sc1 > sc2)) & (ry < ry.shift())
+    for (pts, s), (b1, b2, b3) in book.items():
+        k = pts / 210                                                                   # the S&P's average then
+        level = s0.open * (1 + s * k)
+        hit = (s0.high >= level) if s > 0 else (s0.low <= level)
+        past = lambda f: 100 * (s * (s0.close - s0.open * (1 + s * k * f)) > 0)[hit].mean()    # noqa: E731
+        print(f'  {100 * s * k:+.2f}% from the open, {hit.sum():4} days: closes past the open {past(0):.0f}% (book {b1}), half of it {past(.5):.0f}% ({b2}), all of it {past(1):.0f}% ({b3})')
+        if pts <= 1.6:
+            r = 100 * (s0.close / level - 1)
+            for tag, on in (('any day', hit), ('after an inside day', hit & inside), ('after inside + narrowest of 4', hit & inside & nr(4)), ('after an NR7', hit & nr(7)), ('after a hook day', hit & hook)):
+                B.direction(f'in at {100 * s * k:+.2f}%, out at the close, {tag}', pd.DataFrame({'day': s0.index[on], 's': float(s), 'r': r[on].values}))
 
     B.section('expiration')
     dt = pd.to_datetime(x.index)
