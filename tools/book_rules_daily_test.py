@@ -7,6 +7,9 @@ what the same measure says without the rule:
   80-20's     opened at one end of the range, closed at the other: reverses the next day (Street Smarts)
   RSI dips    RSI(2) < 5, RSI(4) < 30 above the 200 average, out on a bounce: right 84-91% (Connors).
               Against buying ANY other day above the 200 average with the same way out
+              3-day low (over the 200, under the 5-day average, three lower highs and lows), R3
+              (RSI(2) down three days from under 60 to under 10), %b under 0.2 three days (Connors & Alvarez)
+  9 count     nine closes in a row under (over) the close 4 days before: turns back (DeMark)
   VIX         5% under its 10-day average: the next 5 days lose; 5% over: they gain (Connors)
   narrow      NR4, NR7, inside day: the next day is bigger (Crabel, Raschke)
   open        how often the day closes past a move from the open once it was made, S&P 1982-88: his table
@@ -87,12 +90,24 @@ def main():
     rule('VIX 5% under its 10-day average: down', (vix < .95 * m) & fifth, -1, r5, r5.mean())
     rule('VIX 5% over its 10-day average: up', (vix > 1.05 * m) & fifth, 1, r5, r5.mean())
 
+    for s_, tag in ((1, 'down: up'), (-1, 'up: down')):
+        run = (s_ * (c - c.shift(4)) < 0).astype(int)
+        run = run.groupby((run == 0).cumsum()).cumsum()
+        rule(f'9 count {tag} over 5 days', run == 9, s_, r5, r5.mean())
+
     print('\n== buying dips above the 200 average, out on the bounce')
     up = (c > c.rolling(200).mean()).values
     ma5, r2, r4 = c.rolling(5).mean().values, rsi(c, 2).values, rsi(c, 4).values
     every = 100 * (c.values[-1] / c.values[200]) ** (1 / (len(c) - 200)) - 100
+    lower = (h < h.shift()) & (lo < lo.shift())
+    R2 = pd.Series(r2, x.index)
+    pb = (c - c.rolling(5).mean() + c.rolling(5).std(ddof=0)) / (2 * c.rolling(5).std(ddof=0))      # their %b: 5 days, 1 deviation
     for name, enter, leave in (('RSI(2) < 5, out above the 5-day average', up & (r2 < 5), c.values > ma5),
-                               ('RSI(4) < 30, out above 55', up & (r4 < 30), r4 > 55)):
+                               ('RSI(4) < 30, out above 55', up & (r4 < 30), r4 > 55),
+                               ('RSI(4) < 25, out above 55', up & (r4 < 25), r4 > 55),
+                               ('3-day low, out above the 5-day average', up & (c.values < ma5) & (lower & lower.shift(1, fill_value=False) & lower.shift(2, fill_value=False)).values, c.values > ma5),
+                               ('R3, out above 70', up & ((R2 < 10) & (R2 < R2.shift()) & (R2.shift() < R2.shift(2)) & (R2.shift(2) < R2.shift(3)) & (R2.shift(3) < 60)).values, r2 > 70),
+                               ('%b < 0.2 three days, out above 0.8', up & ((pb < .2).rolling(3).sum() == 3).values, (pb > .8).values)):
         for tag, on in ((name, enter), ('   any other day above the 200, same way out', up & ~enter)):
             t = trades(c.values, on, leave)
             g, d = np.array([a[2] for a in t]), np.array([a[1] for a in t])
@@ -168,6 +183,11 @@ def main():
     wk = 100 * (c / c.shift(5) - 1)
     fr = pd.Series(dt.weekday == 4, x.index)
     rule('expiration week: up', third, 1, wk, wk[fr & ~third].mean())
+    at = np.flatnonzero(third.values)
+    for a, b, s_ in ((-6, -1, 1), (-1, 2, -1), (2, 5, 1)):
+        i = np.array([k for k in at if k + a >= 0 and k + b < len(c)])
+        r = 100 * (c.values[i + b] / c.values[i + a] - 1)
+        B.direction(f'expiration {a:+} to {b:+} days: {"up" if s_ > 0 else "down"}', pd.DataFrame({'day': x.index[i], 's': float(s_), 'r': r}), (b - a) * every)
     B.section('pinning: how far the close is from the nearest, 50 = anywhere, less = nearer')
     for since, tag in (('2022-05-11', 'since daily expirations'), (x.index[0], 'monthly expirations, 20 years')):
         for step in (25, 50, 100):

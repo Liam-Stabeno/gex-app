@@ -20,7 +20,9 @@ Each was written down before any result was seen, as its book states it:
               (Dalton's 80% rule), against other days' areas put in the same place
   naked POC   yesterday's busiest price draws price back within a week, against the price as far
               away on the other side
-  TICK        +-1000 on a 5 min bar: fade it (Carter); a half hour never above -50: buy (Altucher)
+  9 count     nine closes in a row under the close 4 bars before (over it): turns back (DeMark's setup)
+  TICK        2 standard deviations out of its last 2 hours: carries on that way (Steenbarger).
+              +-1000 on a 5 min bar: fade it (Carter); a half hour never above -50: buy (Altucher)
   extremes    how often the day's high or low is made early, against coin-flip days
 
 SPX 1-minute bars; where there are none, SPY's matched to SPX's own hour. Points at today's price,
@@ -155,6 +157,19 @@ def battery(days, z, tick=None, quiet=True) -> tuple:
         sg = np.where(above & (bl <= e) & (pdi > mdi), 1, np.where(below & (bh >= e) & (mdi > pdi), -1, 0))
         i = np.flatnonzero((sg != 0) & (adx > 30) & (np.arange(len(bc)) > 100))
         score(f'pullback to the 20 average, {f} min', q[i], m[i], sg[i], (30, 60, None))
+
+    for f in (5, 15, 60):
+        bc = bars(z, f)[3].ravel()
+        per = N // f
+        sg = np.zeros(len(bc))
+        for s_ in (1, -1):
+            run = 0
+            for i in range(4, len(bc)):
+                run = run + 1 if s_ * (bc[i] - bc[i - 4]) < 0 else 0
+                if run == 9:
+                    sg[i] = s_
+        i = np.flatnonzero(sg)
+        score(f'9 count, {f} min', i // per, (i % per + 1) * f - 1, sg[i], (30, 60, None))
 
     # the day's own moves
     ev = {'60% of yesterday\'s range from the open: with it': [], 'range = 14-day ATR: fade': []}
@@ -302,6 +317,15 @@ def battery(days, z, tick=None, quiet=True) -> tuple:
         th, tl = tick
         i = [(d, b * 5 + 4, -1 if th[d, b] >= 1000 else 1) for d in range(n) for b in range(77) if (th[d, b] >= 1000) != (tl[d, b] <= -1000)]
         score('TICK +-1000 on a 5 min bar: fade', *zip(*i), (15, 30, 60))
+        mid, ev2 = (th + tl) / 2, []
+        for d in range(n):
+            last = -99
+            for b in range(24, 77):
+                w_ = mid[d, b - 24:b]
+                if b - last >= 6 and np.isfinite(w_).all() and w_.std() > 0 and abs(mid[d, b] - w_.mean()) >= 2 * w_.std():
+                    ev2.append((d, b * 5 + 4, np.sign(mid[d, b] - w_.mean())))
+                    last = b
+        score('TICK out of its 2 hour range: with it', *zip(*ev2), (30, 60, 120))
         i = [(d, b * 30 + 29, 1) for d in range(n) for b in range(12) if np.nanmax(th[d, b * 6:b * 6 + 6]) <= -50 and np.isfinite(th[d, b * 6:b * 6 + 6]).all()]
         facts['half hours with TICK never above -50'] = len(i)
         if len(i) >= 10:
