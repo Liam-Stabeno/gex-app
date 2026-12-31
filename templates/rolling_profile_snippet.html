@@ -593,7 +593,7 @@
     if (RP_SOLO) {                           // the strike range and zoom mean nothing over time
       document.getElementById('rp-range-box').style.display = total ? 'none' : '';
       document.getElementById('rp-hint').textContent = !total ? RP_SOLO_HINT
-        : w === 'session' ? 'every strike added up · running total since the open' : `every strike added up · one bar = ${windowLabel(w)} · faint bar = still filling · gold arrow = burst flagged`;
+        : w === 'session' ? 'every strike added up · running total since the open' : `every strike added up · one bar = ${windowLabel(w)} · faint bar = still filling${burstsOn() ? ' · gold arrow = burst flagged' : ''}`;
     }
     document.getElementById(`rp-win-${i}`).title = total ? 'Bar size (Session: the running total)' : 'Time frame';
     if (total) return renderTotal(i);
@@ -675,13 +675,16 @@
     if (rpLast) renderRollingProfile(rpLast);
   }
 
+  // Burst arrows are estimates: here only with the price chart's Bursts button on
+  const burstsOn = () => { try { return !!JSON.parse(localStorage.getItem('arrowsShown') || '{}').burst; } catch (_) { return false; } };
+
   // Total's data, only while a chart shows it
   async function fetchFlow() {
     try {
       const [flow, price, flags] = await Promise.all([`/api/delta_flow/0dte`, `/api/price/${RP_SYMBOL}`, `/api/flow_bursts`]
         .map(u => fetch(u).then(r => (r.ok ? r.json() : null))));
       if (!flow) return;
-      rpFlow = { ...flow, price: price || (rpFlow && rpFlow.price) || [], flags: flags || [] };
+      rpFlow = { ...flow, price: price || (rpFlow && rpFlow.price) || [], flags: burstsOn() ? flags || [] : [] };
       rpCols.forEach((c, i) => { if (c.m === 'total') renderColumn(i); });
     } catch (e) { console.warn('[rolling profile] flow', e); }
   }

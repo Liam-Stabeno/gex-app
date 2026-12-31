@@ -126,7 +126,7 @@ def test_a_past_day_from_its_saved_flow(fresh):
     assert F.from_saved("2026-01-02", close=close) == []
 
 
-def test_the_loop_notifies_pushes_and_logs_plain_letters(monkeypatch, capsys):
+def test_the_loop_pushes_and_logs_plain_letters(monkeypatch, capsys):
     call, put, close = day({60: (300, 0)})
     sent, now = [], T0 + 61 * 60 + 2
     monkeypatch.setattr(F.delta_flow, "get_series_0dte", lambda dt: {"call": running(call[:61]), "put": running(put[:61])})
@@ -137,10 +137,10 @@ def test_the_loop_notifies_pushes_and_logs_plain_letters(monkeypatch, capsys):
             raise KeyboardInterrupt
         sent.append("slept")
     monkeypatch.setattr(F.time, "sleep", sleep)
-    F.configure(push=lambda m: sent.append(m["type"]), notify=lambda t, line: sent.append(t), closes=lambda: close)
+    F.configure(push=lambda m: sent.append(m["type"]), closes=lambda: close)
     with pytest.raises(KeyboardInterrupt):
         F.loop()
-    assert sent == ["slept", "▲ BULLISH flow: calls bought", "flow_burst"]
+    assert sent == ["slept", "flow_burst"], "no Windows notice: its direction is an estimate"
     assert capsys.readouterr().out.isascii()
 
 

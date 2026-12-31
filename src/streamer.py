@@ -22,6 +22,7 @@ Usage:
 import json
 import time
 import threading
+from collections import deque
 import requests
 import websocket
 from datetime import datetime
@@ -67,6 +68,8 @@ _FUTURES_KEYS       = {'1': ('bid', float), '2': ('ask', float), '3': ('last', f
 #   last trade was (Schwab sends about one update a second, so a jump can hold several)
 OPTIONS_FIELDS   = '0,2,3,4,8,16,17,18'
 ALERT_THRESHOLD  = 300    # weighted contracts to trigger a flow alert
+PART_SEC   = 2.0          # parts of one multi-part order come through within this many seconds
+PART_SHARE = 0.3          # another contract trading this share of an alert's size then may be a part
                           # 0DTE weight=1.0 → 300 raw contracts
                           # MULTI weight=0.15 → ~2000 raw contracts
 
@@ -204,6 +207,18 @@ def _parse_options(msg: dict) -> list:
     return quotes
 
 
+def side_known(last, bid, ask, last_size, contracts) -> bool:
+    """Whether one trade's side can be read off the tape at all: a single print, exactly at the bid
+    or the ask that stood before it. Not known: several trades in one update (`last` is only the
+    newest), a price inside or outside the quote, or one between the exchange's steps ($0.05 under
+    $3, else $0.10), where no quote ever stands: a part of a multi-part order or an auction fill.
+    None of the 672 alerts of 10/29-12/31/2026 passed this and had no other part near them."""
+    if not last or bid is None or ask is None or not 0 < bid < ask or not last_size:
+        return False
+    return (round(last * 100) % (5 if last < 3 else 10) == 0 and last_size >= 0.9 * contracts
+            and min(abs(last - bid), abs(last - ask)) < EPS)
+
+
 class SchwabStreamer:
     """
     Persistent Schwab WebSocket streamer with automatic reconnection.
@@ -247,6 +262,7 @@ class SchwabStreamer:
         # that changed; missing ones are filled from here. Kept across watch-list
         # updates (contracts persist), cleared when the ET date changes.
         self._last_quote     = {}    # symbol -> {'bid', 'ask', 'last', 'volume'}
+        self._recent_trades  = deque(maxlen=5000)    # (time, symbol, contracts): other parts of an order
         self._last_quote_day = None
 
     # ── Public API ──────────────────────────────────────────────────────────────
@@ -580,6 +596,8 @@ class SchwabStreamer:
         delta = quote['volume'] - prev_vol
         if delta <= 0:
             return
+        now = time.time()
+        self._recent_trades.append((now, symbol, delta))
 
         weighted = delta * meta['weight']
         if weighted < ALERT_THRESHOLD:
@@ -613,23 +631,41 @@ class SchwabStreamer:
         # Underlying symbol — strip option suffix (e.g. "SPY   260522C..." → "SPY")
         underlying = meta.get('underlying') or symbol[:3].strip()
         if self.on_flow_alert:
-            try:
-                self.on_flow_alert({
-                    'symbol':            symbol,
-                    'underlying':        underlying,
-                    'strike':            meta['strike'],
-                    'side':              meta['side'],
-                    'expiry_label':      meta['expiry_label'],
-                    'is_0dte':           meta.get('is_0dte', False),
-                    'volume_delta':      delta,
-                    'weighted_delta':    weighted,
-                    'last':              quote['last'],
-                    'bid':               bid if bid is not None else quote['bid'],   # the quote it was judged on
-                    'ask':               ask if ask is not None else quote['ask'],
-                    'direction':         direction,
-                    'direction_certain': direction_certain,
-                    'delta':             meta.get('delta', 0.50),
-                    'oi':                meta.get('oi', 0),
-                })
-            except Exception as exc:
-                print(f'[STREAMER] on_flow_alert error: {exc}')
+            alert = {
+                'time':              int(now),
+                'symbol':            symbol,
+                'underlying':        underlying,
+                'strike':            meta['strike'],
+                'side':              meta['side'],
+                'expiry_label':      meta['expiry_label'],
+                'is_0dte':           meta.get('is_0dte', False),
+                'volume_delta':      delta,
+                'weighted_delta':    weighted,
+                'last':              quote['last'],
+                'bid':               bid if bid is not None else quote['bid'],   # the quote it was judged on
+                'ask':               ask if ask is not None else quote['ask'],
+                'direction':         direction,
+                'direction_certain': direction_certain,
+                'delta':             meta.get('delta', 0.50),
+                'oi':                meta.get('oi', 0),
+                'last_size':         quote['last_size'],
+                'known':             False,      # the pages show a direction only when this is True
+            }
+            if direction_certain and side_known(last, bid, ask, quote['last_size'], delta) and not self._other_part(now, symbol, delta):
+                # nothing else so far: its other part may still come through
+                threading.Timer(PART_SEC, self._send_alert, (alert, now)).start()
+            else:
+                self._send_alert(alert)
+
+    def _other_part(self, at: float, symbol: str, contracts: int) -> bool:
+        """Did another contract trade a like size (PART_SHARE of it or more) within PART_SEC of `at`?"""
+        return any(abs(t - at) <= PART_SEC and s != symbol and n >= PART_SHARE * contracts
+                   for t, s, n in list(self._recent_trades))
+
+    def _send_alert(self, alert: dict, at: float | None = None):
+        if at is not None:
+            alert['known'] = not self._other_part(at, alert['symbol'], alert['volume_delta'])
+        try:
+            self.on_flow_alert(alert)
+        except Exception as exc:
+            print(f'[STREAMER] on_flow_alert error: {exc}')

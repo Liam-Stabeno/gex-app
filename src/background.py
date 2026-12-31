@@ -34,7 +34,6 @@ import delta_flow
 import flow_alerts
 import flow_burst
 import market_recorder
-import notify
 import rolling_profile
 import sse
 import expiry
@@ -333,20 +332,36 @@ def _refresh_prices(day: str, **kw):
 def _finish_evening_pass(day, now: datetime) -> bool:
     """Finish an earlier session's 17:15 pass, by 9:00 of the next session. True when done."""
     import option_history as oh
-    _refresh_prices(day.isoformat(), days=(now.date() - day).days + 2)
+    _refresh_prices(day.isoformat(), days=max(7, (now.date() - day).days + 2))
     with oh.history_lock(wait=60) as lock:
         if not lock.ok:
             return False
         todo = oh.load_rest(day, _DATA_DIR)
-        if todo is None:
-            todo = oh.missed_contracts(day, _DATA_DIR)
+        todo = oh.missed_contracts(day, _DATA_DIR) if todo is None else oh.still_short(day, todo, data_dir=_DATA_DIR)
         todo = [c for c in todo if c[1] >= now.date().isoformat()]      # expired ones are gone
         print(f'[history] finishing the {day} evening pass: {len(todo)} contracts left')
-        s, finished = oh.pull_rest(day, todo, oh.day_range_ms(day)[1], stop_at=_next_session_9am(now), data_dir=_DATA_DIR)
+        s, finished = oh.pull_rest(day, todo, oh.trading_day_ms(day)[1], stop_at=_next_session_9am(now), data_dir=_DATA_DIR)
         print(f'[history] later-expiration bars for {day}: {s}')
         if finished:
             _history_mark(day.isoformat(), 'rest:done')
         return finished
+
+
+def _recheck_days(day) -> list:
+    """Earlier sessions whose bars are compared once more with what traded: their last trades
+    (16:15-17:00) weren't out yet when their own evening pass ran."""
+    import option_history as oh
+    out = []
+    for i in range(1, 15):
+        d = day - timedelta(days=i)
+        if not _is_session(d):
+            continue
+        done = _history_done(d.isoformat())
+        if 'rest:done' in done and 'recheck:done' not in done and oh.load_volumes(d, _DATA_DIR):
+            out.append(d)
+        if len(out) == CATCH_UP_SESSIONS:
+            break
+    return out
 
 
 def option_history_loop():
@@ -354,7 +369,8 @@ def option_history_loop():
     them (option_history.py): today's 0DTE 8 minutes before the options close (contracts
     vanish at expiry; 15:52, or 13:07 on an early-close day), again just after the close
     if still served, then at 17:15 every later-expiration contract within
-    +-10% (all listed expirations) that traded today, after the latest SPX / ES / VIX / internals
+    +-10% (all listed expirations) whose saved bars fall short of what it traded today, or on
+    an earlier day not yet rechecked, after the latest SPX / ES / VIX / internals
     history at every interval (market_history.refresh_recent). Session days only. An evening
     pass cut off (the app closed) goes on where it stopped at the next start: _catch_up_day."""
     import key_dates
@@ -377,7 +393,10 @@ def option_history_loop():
                     if lock.ok and zero:
                         ch, cm = map(int, pre_to.split(':'))
                         stop = now.replace(hour=ch, minute=cm, second=50).timestamp()
-                        s = oh.pull(zero, oh.day_range_ms(d)[0], int(time.time() * 1000), rate=1.6, stop_at=stop)
+                        # yesterday's trades after 16:15 are out by now, and gone with today's close
+                        prev = oh.session_before(d)
+                        starts = oh.short_since(prev, [prev], _DATA_DIR)
+                        s = oh.pull(zero, oh.trading_day_ms(d)[0], int(time.time() * 1000), rate=1.6, stop_at=stop, starts=starts)
                         print(f'[history] 0DTE bars before expiry: {s}')
                         _history_mark(today, '0dte:done')
             elif session and fin_from <= hm < fin_to and _history_pending(done, '0dte_final'):
@@ -400,16 +419,19 @@ def option_history_loop():
                 _refresh_prices(today)
                 # every listed expiration within +-10% that traded today (+-300 pts / 30 days
                 # missed far strikes and the December / LEAPS contracts)
-                rest = oh.load_rest(d, _DATA_DIR)
+                rest, recheck = oh.load_rest(d, _DATA_DIR), _recheck_days(d)
                 if rest is None:
-                    listed, _ = oh.all_listed_contracts(10.0, traded_only=True)
-                    rest = [c[:4] for c in listed if c[1] > today]
+                    rest = oh.evening_list(d, recheck, _DATA_DIR)
                     oh.save_rest(d, rest, _DATA_DIR)
                 with oh.history_lock(wait=1800) as lock:
-                    if lock.ok:
-                        s, _ = oh.pull_rest(d, rest, int(time.time() * 1000), data_dir=_DATA_DIR)
+                    if lock.ok:         # up to 30 minutes later: the pull that held it may have saved some
+                        starts = oh.short_since(d, recheck, _DATA_DIR)
+                        rest = oh.still_short(d, oh.load_rest(d, _DATA_DIR) or [], starts, _DATA_DIR)
+                        s, _ = oh.pull_rest(d, rest, int(time.time() * 1000), data_dir=_DATA_DIR, starts=starts)
                         print(f'[history] later-expiration bars for today: {s}')
                         _history_mark(today, 'rest:done')
+                        for r in recheck:
+                            _history_mark(r.isoformat(), 'recheck:done')
             elif time.time() >= retry_at and (missed := _catch_up_day(now)):
                 retry_at = time.time() + 600            # a failure waits; a finished day doesn't
                 if _finish_evening_pass(missed, now):
@@ -726,7 +748,7 @@ def init(cache, candle_cache, cache_lock, csv_lock,
     market_recorder.configure(meta_fn=_contract_meta_tuple, greeks_fn=_contract_greeks,
                               oi_fn=_oi_cache.get, spot_fn=current_spot)
     rolling_profile.set_gamma_provider(zero_dte_gamma)
-    flow_burst.configure(push=sse.push, notify=notify.windows, closes=spx_closes)
+    flow_burst.configure(push=sse.push, closes=spx_closes)
 
 
 # ── GEX ──────────────────────────────────────────────────────────────────────
@@ -1578,7 +1600,7 @@ def on_streamer_candle(candle: dict):
 
 def on_flow_alert(alert: dict):
     """Called by SchwabStreamer when a weighted options volume spike is detected."""
-    alert['time'] = int(datetime.now().timestamp())
+    alert.setdefault('time', int(time.time()))
     sse.push({'type': 'flow_alert', **alert})
     flow_alerts.append(alert)
     ts = datetime.now().strftime('%H:%M:%S')

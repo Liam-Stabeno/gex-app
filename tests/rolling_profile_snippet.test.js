@@ -288,6 +288,9 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   const say = total.options.plugins.tooltip.callbacks;
   assert.strictEqual(say.label({ chart: total, dataset: fl, dataIndex: 0, raw: 40e6 }), 'Bullish +40M (calls +60M, puts -20M)');
   assert.strictEqual(say.title([{ dataset: fl, dataIndex: 0 }]), '09:30 – 09:35');
+  assert.deepStrictEqual(say.afterBody([{ dataset: fl, dataIndex: 0 }]), [], 'burst flags are estimates: none until the Bursts button is on');
+  localStorage.setItem('arrowsShown', '{"burst":true}');
+  await poll(); await tick();
   assert.deepStrictEqual(say.afterBody([{ dataset: fl, dataIndex: 0 }]), ['▲ flag 09:35: calls bought, 3.1x normal, price still calm'], 'on the bar its last minute was in');
   assert.deepStrictEqual(say.afterBody([{ dataset: fl, dataIndex: 1 }]), []);
   // GEX: gamma sold to dealers up, bought from them down; in the page's unit

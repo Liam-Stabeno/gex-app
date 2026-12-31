@@ -1,8 +1,10 @@
 """
-Get back as much as Schwab still has (run any time; safe to re-run, everything dedups):
+Get back what is missing and Schwab still has (run any time; it looks at what is saved first
+and asks only for the rest):
 
   1. 1-minute trade bars for every listed SPX option contract within --band points,
-     all expirations, as far back as Schwab keeps them (~31 trading days)
+     all expirations, as far back as Schwab keeps them (~31 trading days): each one's daily
+     bars first, then the minutes of the days the saved bars fall short of
   2. on a trading day before the close: today's 0DTE again at 15:55 (contracts vanish
      at expiry) and once more at 16:01 if Schwab still lists them
   3. price history for SPX, ES, the VIX family, TICK, TRIN, SPY, QQQ, NDX, RUT at every
@@ -14,7 +16,7 @@ import argparse
 import os
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
@@ -55,18 +57,17 @@ def main():
             today = now.date().isoformat()
             zero = oh.contracts_from_chain(chain, spot, spot * 0.05, expiries={today})
             rest = [c for c in oh.contracts_from_chain(chain, spot, a.band) if c[1] != today]
-            start_ms = int((now - timedelta(days=a.days)).timestamp() * 1000)
+            days = oh.finished_sessions(a.days, now)
             before_close = bool(zero) and time.time() < at(15, 55)
             print(f'spot {spot:.2f}: {len(rest)} contracts in later expirations, {len(zero)} 0DTE', flush=True)
 
-            s = oh.pull(rest, start_ms, int(time.time() * 1000), rate=a.rate,
-                        stop_at=at(15, 54, 30) if before_close else None)
-            done = s['contracts']
+            s = oh.fill_missing(rest, days, rate=a.rate, stop_at=at(15, 54, 30) if before_close else None)
+            done = s['checked'] + s['failed']
             print(f'[backfill] later expirations: {s}', flush=True)
 
             if before_close:
                 sleep_until(at(15, 55))
-                day0, _ = oh.day_range_ms(now.date())
+                day0, _ = oh.trading_day_ms(now.date())
                 s0 = oh.pull(zero, day0, int(time.time() * 1000), rate=1.6, stop_at=at(15, 59, 50))
                 print(f'[backfill] 0DTE before expiry: {s0}', flush=True)
                 sleep_until(at(16, 1))
@@ -77,7 +78,7 @@ def main():
                 else:
                     print('[backfill] 0DTE no longer served after the close', flush=True)
                 if done < len(rest):
-                    s2 = oh.pull(rest[done:], start_ms, int(time.time() * 1000), rate=a.rate)
+                    s2 = oh.fill_missing(rest[done:], days, rate=a.rate)
                     print(f'[backfill] later expirations, rest: {s2}', flush=True)
 
     print('[backfill] price history (SPX, ES, VIX family, internals, ETFs):', flush=True)

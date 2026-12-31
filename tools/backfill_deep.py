@@ -84,13 +84,14 @@ def main():
               f'{len(near):,} within 30 days, {len(deep):,} for 5-min / daily', flush=True)
 
         now_ms = int(time.time() * 1000)
+        far = [c[:4] for c in near if abs(c[2] - spot) > 300]
+        print(f'[deep] 2. 1m bars missing for {len(far):,} contracts', flush=True)
+        print(f'[deep] 1m: {oh.fill_missing(far, oh.finished_sessions(45), rate=a.rate, stop_at=stop_at)}', flush=True)
         stages = [
-            ('1m', [c for c in near if abs(c[2] - spot) > 300],
-             int((datetime.now(ET) - timedelta(days=45)).timestamp() * 1000)),
             ('5m', deep, int(datetime(today.year - 1, today.month, 1, tzinfo=ET).timestamp() * 1000)),
             ('1d', deep, int(datetime(today.year - 3, 1, 1, tzinfo=ET).timestamp() * 1000)),
         ]
-        for n, (size, todo, start_ms) in enumerate(stages, 2):
+        for n, (size, todo, start_ms) in enumerate(stages, 3):
             done = prog.setdefault(size, set())
             todo = [c[:4] for c in todo if c[0] not in done]
             print(f'[deep] {n}. {size} bars: {len(todo):,} contracts to go '

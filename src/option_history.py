@@ -8,15 +8,20 @@ Schwab serves this history only while a contract is listed (about 31 trading day
 the close, the other expirations after it (background.option_history_loop), and
 tools/backfill_option_history.py pulls whatever is still listed.
 
+Every pull looks at what is saved first and asks only for what is missing: a contract whose
+saved bars add up to the day's volume isn't asked for again (saved_volumes, evening_list,
+fill_missing).
+
 Requests are paced (default 1 per second) so the live app keeps headroom under
 Schwab's ~120 requests/minute; a 429 pauses a minute and retries.
 """
+import bisect
 import csv
 import gzip
 import json
 import os
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import requests
 
@@ -33,9 +38,11 @@ import expiry
 ET = ZoneInfo('America/New_York')
 
 
-def contracts_from_chain(chain: dict, spot: float, band: float, expiries=None, traded_only=False) -> list:
+def contracts_from_chain(chain: dict, spot: float, band: float, expiries=None, traded_only=False,
+                         volumes: dict | None = None) -> list:
     """[(symbol, expiry 'YYYY-MM-DD', strike, side)] within `band` pts of spot, for the
-    given expiry dates (None = all), nearest expiry first. traded_only: totalVolume > 0."""
+    given expiry dates (None = all), nearest expiry first. traded_only: totalVolume > 0.
+    volumes: filled with {symbol: totalVolume} of the contracts returned."""
     out = []
     for side, key in (('call', 'callExpDateMap'), ('put', 'putExpDateMap')):
         for exp_key, strikes in (chain.get(key) or {}).items():
@@ -49,6 +56,8 @@ def contracts_from_chain(chain: dict, spot: float, band: float, expiries=None, t
                         continue
                     if o.get('symbol') and (not traded_only or (o.get('totalVolume') or 0) > 0):
                         out.append((o['symbol'], exp, k, side))
+                        if volumes is not None:
+                            volumes[o['symbol']] = int(o.get('totalVolume') or 0)
     out.sort(key=lambda c: (c[1], abs(c[2] - spot), c[3]))
     return out
 
@@ -79,10 +88,12 @@ def _get(url: str, params: dict, tries: int = 3):
             time.sleep(2 * (i + 1))
 
 
-def all_listed_contracts(band_pct: float = 10.0, traded_only: bool = False, pause: float = 0.7):
+def all_listed_contracts(band_pct: float = 10.0, traded_only: bool = False, pause: float = 0.7,
+                         volumes: dict | None = None):
     """([(symbol, expiry, strike, side, expiration type)], spot) for every listed SPX
     expiration (one chain request each: a single all-dates chain is too large for
-    Schwab) within band_pct of spot. traded_only: today's totalVolume > 0."""
+    Schwab) within band_pct of spot. traded_only: today's totalVolume > 0. volumes: filled
+    with {symbol: today's totalVolume}."""
     r = _get('https://api.schwabapi.com/marketdata/v1/expirationchain', {'symbol': '$SPX'})
     if r is None or not r.ok:
         raise RuntimeError('SPX expiration list unavailable')
@@ -101,7 +112,8 @@ def all_listed_contracts(band_pct: float = 10.0, traded_only: bool = False, paus
             continue
         ch = r.json()
         spot = spot or ch.get('underlyingPrice')
-        for c in contracts_from_chain(ch, spot, spot * band_pct / 100, traded_only=traded_only):
+        for c in contracts_from_chain(ch, spot, spot * band_pct / 100, traded_only=traded_only,
+                                      **({} if volumes is None else {'volumes': volumes})):
             out.append((*c, e.get('expirationType', '')))
     return out, spot
 
@@ -181,10 +193,12 @@ def save_bars(rows_by_day: dict, data_dir: str | None = None, size: str = '1m') 
 
 def pull(contracts: list, start_ms: int, end_ms: int, rate: float = 1.0, log_every: int = 100,
          data_dir: str | None = None, stop_at: float | None = None, size: str = '1m',
-         on_saved=None) -> dict:
+         on_saved=None, starts: dict | None = None) -> dict:
     """Fetch and save bars for each contract. Saves every `log_every` contracts so a
     stopped run keeps what it got; on_saved(symbols) is called after each save (a
-    resumable run records its progress there). stop_at: epoch s to stop by."""
+    resumable run records its progress there). stop_at: epoch s to stop by. starts:
+    {symbol: ms} for contracts to ask from another moment than start_ms."""
+    starts = starts or {}
     token, token_at = get_access_token(), time.time()
     pending, stats, batch = {}, {'contracts': 0, 'with_bars': 0, 'bars': 0, 'added': 0}, []
     failed = []                             # retried once at the end
@@ -204,7 +218,7 @@ def pull(contracts: list, start_ms: int, end_ms: int, rate: float = 1.0, log_eve
         if time.time() - token_at > 600:
             token, token_at = get_access_token(), time.time()
         t0 = time.time()
-        bars = fetch_bars(sym, start_ms, end_ms, token, size)
+        bars = fetch_bars(sym, starts.get(sym, start_ms), end_ms, token, size)
         stats['contracts'] += 1
         if bars is not None:                # failed requests aren't recorded as done
             batch.append(sym)
@@ -228,7 +242,7 @@ def pull(contracts: list, start_ms: int, end_ms: int, rate: float = 1.0, log_eve
         time.sleep(30)
         still = []
         for sym, exp, k, side in failed:
-            bars = fetch_bars(sym, start_ms, end_ms, None, size)
+            bars = fetch_bars(sym, starts.get(sym, start_ms), end_ms, None, size)
             if bars is None:
                 still.append(sym)
                 continue
@@ -332,9 +346,10 @@ def save_rest(day: date, contracts: list, data_dir: str | None = None):
 
 
 def pull_rest(day: date, contracts: list, end_ms: int, rate: float = 1.5, stop_at: float | None = None,
-              data_dir: str | None = None) -> tuple:
+              data_dir: str | None = None, starts: dict | None = None) -> tuple:
     """Pull `day`'s bars for `contracts`, crossing each off the list on disk as it is saved,
-    so an app closed part way goes on from there. (stats, True unless stop_at cut it short)."""
+    so an app closed part way goes on from there. (stats, True unless stop_at cut it short).
+    starts: from when to ask for a contract that an earlier day is missing bars of too."""
     left = {c[0]: c for c in contracts}
     save_rest(day, list(left.values()), data_dir)
 
@@ -343,8 +358,8 @@ def pull_rest(day: date, contracts: list, end_ms: int, rate: float = 1.5, stop_a
             left.pop(s, None)
         save_rest(day, list(left.values()), data_dir)
 
-    stats = pull(contracts, day_range_ms(day)[0], end_ms, rate=rate, stop_at=stop_at,
-                 data_dir=data_dir, on_saved=saved)
+    stats = pull(contracts, trading_day_ms(day)[0], end_ms, rate=rate, stop_at=stop_at,
+                 data_dir=data_dir, on_saved=saved, starts=starts)
     return stats, not (stop_at and left and time.time() >= stop_at)
 
 
@@ -359,16 +374,170 @@ def _day_rows(prefix: str, day: date, data_dir: str | None = None):
 
 def missed_contracts(day: date, data_dir: str | None = None) -> list:
     """The list for a finished day whose evening pass never made one (the app was closed at
-    17:15): still listed within 10% of spot, not in the day's bar file, and not shown with no
-    volume all day by the app's minute chain. Contracts that chain doesn't reach are asked for."""
-    have = {r['symbol'] for r in _day_rows('option_trade_bars_SPX', day, data_dir)}
+    17:15): still listed within 10% of spot, with fewer trades saved than the app's minute
+    chain saw that day. Contracts that chain doesn't reach are asked for when none are saved."""
+    have = saved_volumes([day], data_dir)[day]
     vol = {}
     for r in _day_rows('option_chain_SPX', day, data_dir):
         k = (r['root'], r['expiry'], float(r['strike']), r['side'])
         vol[k] = max(vol.get(k, 0.0), float(r['volume'] or 0))
     listed, _ = all_listed_contracts(10.0)
-    return [c[:4] for c in listed if c[1] > day.isoformat() and c[0] not in have
-            and vol.get((c[0][:6].strip(), *c[1:4]), 1) > 0]
+    return [c[:4] for c in listed if c[1] > day.isoformat()
+            and have.get(c[0], 0) < vol.get((c[0][:6].strip(), *c[1:4]), 0 if c[0] in have else 1)]
+
+
+# ── What is missing, before anything is asked for ────────────────────────────────────────
+def session_before(day: date) -> date:
+    import key_dates
+    day -= timedelta(days=1)
+    while key_dates.session_on_or_after(day) != day:
+        day -= timedelta(days=1)
+    return day
+
+
+def trading_day_ms(day: date) -> tuple:
+    """(start, end) of a trading day as Schwab counts a contract's volume: from 20:00 ET the
+    session before (the overnight session opens 20:15) to 18:00. Ask from the evening before:
+    for one day alone, 0:00 to 24:00, Schwab leaves out the overnight trades, and the evening
+    passes of 12/09-12/29/2026 lost them."""
+    at = lambda d, h: int(datetime(d.year, d.month, d.day, h, tzinfo=ET).timestamp() * 1000)  # noqa: E731
+    return at(session_before(day), 20), at(day, 18)
+
+
+def saved_volumes(days: list, data_dir: str | None = None) -> dict:
+    """{day: {contract: volume of its saved 1-minute bars}} for these trading days."""
+    days = sorted(days)
+    spans = [trading_day_ms(d) for d in days]
+    starts, out, seen = [s for s, _ in spans], {d: {} for d in days}, set()
+    d = session_before(days[0]) if days else None
+    while days and d <= days[-1]:
+        for r in _day_rows('option_trade_bars_SPX', d, data_dir):
+            t, key = int(r['time']) * 1000, (r['time'], r['symbol'])
+            i = bisect.bisect_right(starts, t) - 1
+            if i < 0 or t >= spans[i][1] or key in seen:
+                continue
+            seen.add(key)                               # a day's .csv repeats its .csv.gz
+            v = out[days[i]]
+            v[r['symbol']] = v.get(r['symbol'], 0) + int(float(r['volume'] or 0))
+        d += timedelta(days=1)
+    return out
+
+
+def _volumes_path(day: date, data_dir: str | None = None) -> str:
+    return os.path.join(data_dir or DATA_DIR, f'option_volumes_SPX_{day.isoformat()}.json')
+
+
+def save_volumes(day: date, volumes: dict, data_dir: str | None = None):
+    """What each contract traded that day, by Schwab's own count: what the bars must add up to."""
+    p = _volumes_path(day, data_dir)
+    with open(p + '.tmp', 'w') as f:
+        json.dump(volumes, f)
+    os.replace(p + '.tmp', p)
+
+
+def load_volumes(day: date, data_dir: str | None = None) -> dict:
+    try:
+        with open(_volumes_path(day, data_dir)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def contract_of(symbol: str) -> tuple | None:
+    """(symbol, expiry, strike, side) from the contract's own symbol."""
+    e = expiry.of_symbol(symbol)
+    return (symbol, e[1], int(symbol[13:]) / 1000, 'call' if symbol[12] == 'C' else 'put') if e else None
+
+
+def short_since(day: date, recheck=(), data_dir: str | None = None) -> dict:
+    """{contract: ms to ask from} for contracts an earlier day (one of `recheck`) has too few
+    bars of, still listed after `day`: the evening before the first such day."""
+    have, out = saved_volumes(list(recheck), data_dir), {}
+    for d in sorted(recheck):
+        for sym, v in load_volumes(d, data_dir).items():
+            e = expiry.of_symbol(sym)
+            if sym not in out and e and e[1] > day.isoformat() and have[d].get(sym, 0) < v:
+                out[sym] = trading_day_ms(d)[0]
+    return out
+
+
+def evening_list(day: date, recheck=(), data_dir: str | None = None) -> list:
+    """What the evening pass has to ask for: contracts of every later expiration within 10%
+    that traded today and whose saved bars don't add up to it yet, then those an earlier day is
+    short of (the last trades of a day only come out overnight). Saves today's volumes."""
+    volumes = {}
+    listed, _ = all_listed_contracts(10.0, traded_only=True, volumes=volumes)
+    save_volumes(day, volumes, data_dir)
+    have = saved_volumes([day], data_dir)[day]
+    out = [c[:4] for c in listed if c[1] > day.isoformat() and have.get(c[0], 0) < volumes.get(c[0], 1)]
+    asked = {c[0] for c in out}
+    return out + [contract_of(s) for s in short_since(day, recheck, data_dir) if s not in asked]
+
+
+def still_short(day: date, contracts: list, starts=(), data_dir: str | None = None) -> list:
+    """A saved list without the contracts whose bars add up by now (another pull saved them).
+    Those in `starts` (short on an earlier day) stay."""
+    have, vol = saved_volumes([day], data_dir)[day], load_volumes(day, data_dir)
+    return [c for c in contracts if c[0] in starts or have.get(c[0], 0) < vol.get(c[0], have.get(c[0], 0) + 1)]
+
+
+def fill_missing(contracts: list, days: list, rate: float = 1.5, stop_at: float | None = None,
+                 data_dir: str | None = None, log_every: int = 400) -> dict:
+    """Bring `days` (finished sessions) up to date for these contracts. Each one's daily bars
+    are asked for once, for all the days: they are saved, and their volumes say which days the
+    saved 1-minute bars fall short of. Only those days' minutes are asked for."""
+    days = sorted(days)
+    have, stats = saved_volumes(days, data_dir), {'checked': 0, 'short': 0, 'failed': 0, 'minutes added': 0, 'daily added': 0}
+    rows, last = {'1d': {}, '1m': {}}, 0.0
+
+    def ask(sym, a, b, size):
+        nonlocal last
+        time.sleep(max(0.0, last + (1 / rate if rate > 0 else 0) - time.time()))
+        last = time.time()
+        return fetch_bars(sym, a, b, None, size)
+
+    def keep(c, bars, size):
+        for x in bars:
+            day = datetime.fromtimestamp(x['datetime'] / 1000, ET).date().isoformat()
+            rows[size].setdefault(day, []).append([int(x['datetime'] // 1000), *c, x['open'], x['high'], x['low'], x['close'], x['volume']])
+
+    def flush():
+        stats['daily added'] += save_bars(rows['1d'], data_dir, '1d')
+        stats['minutes added'] += save_bars(rows['1m'], data_dir, '1m')
+        rows['1d'].clear(), rows['1m'].clear()
+
+    for i, c in enumerate(contracts if days else [], 1):
+        if stop_at and time.time() >= stop_at:
+            print(f'[option_history] stopped at the deadline after {i - 1} contracts', flush=True)
+            break
+        c = tuple(c[:4])
+        daily = ask(c[0], day_range_ms(days[0])[0], day_range_ms(days[-1])[1], '1d')
+        if daily is None:
+            stats['failed'] += 1
+            continue
+        keep(c, daily, '1d')
+        stats['checked'] += 1
+        traded = {datetime.fromtimestamp(x['datetime'] / 1000, ET).date(): x['volume'] for x in daily}
+        short = [d for d in days if have[d].get(c[0], 0) < traded.get(d, 0)]
+        if short:
+            bars = ask(c[0], trading_day_ms(short[0])[0], trading_day_ms(short[-1])[1], '1m')
+            stats['short' if bars is not None else 'failed'] += 1
+            keep(c, bars or [], '1m')
+        if i % log_every == 0:
+            flush()
+            print(f'[option_history] {i}/{len(contracts)} contracts: {stats}', flush=True)
+    flush()
+    return stats
+
+
+def finished_sessions(days: int, now: datetime | None = None) -> list:
+    """The sessions of the last `days` calendar days that are over (18:00 ET)."""
+    now = now or datetime.now(ET)
+    d, out = session_before((now.date() + timedelta(days=1)) if now.hour >= 18 else now.date()), []
+    while d >= now.date() - timedelta(days=days):
+        out.append(d)
+        d = session_before(d)
+    return out[::-1]
 
 
 def day_range_ms(day: date) -> tuple:

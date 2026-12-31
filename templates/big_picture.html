@@ -18,6 +18,7 @@
     .btn.active { border-color: #00d4ff; color: #00d4ff; }
     .grp { display: inline-flex; gap: 3px; }
     #spot { font-size: 15px; font-weight: bold; color: #fff; }
+    #avg { font-size: 12px; color: #c08cff; white-space: nowrap; }
     .up { color: #00ff88; } .down { color: #ff4466; } .dim { color: #8a8a9c; }
     #ohlc { color: #b4b4c4; }
     .key { display: inline-flex; align-items: center; gap: 5px; color: #b4b4c4; font-size: 11px; }
@@ -35,6 +36,7 @@
 <div class="bar">
     <h1>BIG PICTURE · SPX</h1>
     <span id="spot">—</span><span id="change"></span>
+    <span id="avg" title="SPX's average close over the last 200 sessions, today's price included, and how far SPX is from it"></span>
     <span class="grp" id="frames" title="How much time one candle covers. Hours are counted from the 9:30 ET open, so the day's last 1 hour candle is 30 minutes and its second 4 hour candle 2 and a half hours.">
         <button class="btn" data-frame="0">DAILY</button><button class="btn" data-frame="240">4 HOUR</button><button class="btn" data-frame="60">1 HOUR</button><button class="btn" data-frame="30">30 MIN</button><button class="btn" data-frame="15">15 MIN</button></span>
     <span class="grp" id="ranges" title="How far back to show. Drag to scroll, wheel to zoom, double-click the price axis to fit it again.">
@@ -42,7 +44,8 @@
     <span class="grp">
         <button class="btn" id="areas-btn" title="Show or hide the areas where the open, high, low and close of different days line up">AREAS</button>
         <button class="btn" id="strong-btn" title="Only the 15 strongest areas">TOP 15</button>
-        <button class="btn" id="wick-btn" title="An arrow on every wick that stopped where at least 3 opens, highs, lows or closes of the 320 sessions before landed, within 1.5 points. The wick is 40% of its candle or more, and 1.5 points or more. Point at one to see the old prices. Tested on 637 days: price moved away from these wicks no more often than from wicks at made-up prices.">WICKS</button></span>
+        <button class="btn" id="wick-btn" title="An arrow on every wick that stopped where at least 3 opens, highs, lows or closes of the 320 sessions before landed, within 1.5 points. The wick is 40% of its candle or more, and 1.5 points or more. Point at one to see the old prices. Tested on 637 days: price moved away from these wicks no more often than from wicks at made-up prices.">WICKS</button>
+        <button class="btn" id="avg-btn" title="The 200-day moving average: the average of the last 200 daily closes, on every candle size. Zoomed in, the line can be off the chart; the number at the top still shows it.">200 DAY</button></span>
     <span class="grp" id="by" title="What makes an area strong: how long price spent inside it, or how many opens, highs, lows and closes landed in it, or how many 15 minute wicks ended in it">
         <button class="btn" data-by="time">BY TIME</button><button class="btn" data-by="landings">BY LANDINGS</button><button class="btn" data-by="wicks">BY WICKS</button></span>
     <button class="btn" id="clock-btn" title="Show times in Eastern (24-hour) or Pacific (12-hour), here and on the dashboard"></button>
@@ -150,6 +153,21 @@ function wickText(side, tip, old, most = 4) {
 }
 // ── WICKS END ──
 
+// ── AVERAGE START (tests/big_picture.test.js) ──
+const AVG_DAYS = 200;
+// daily candles [date, o, h, l, c] -> {date: the average of the n closes up to that day}, from the n-th day on
+function dayAverage(daily, n) {
+    const out = new Map();
+    let sum = 0;
+    daily.forEach((b, i) => {
+        sum += b[4] - (i >= n ? daily[i - n][4] : 0);
+        if (i >= n - 1) out.set(b[0], sum / n);
+    });
+    return out;
+}
+const averageText = (price, avg) => `200-DAY ${avg.toFixed(2)} · SPX ${Math.abs(price - avg).toFixed(1)} ${price >= avg ? 'above' : 'below'}`;
+// ── AVERAGE END ──
+
 // ── FRAMES START (tests/big_picture.test.js) ──
 const STEP_MIN = 15;      // the server's intraday candles; the longer ones are added up from them
 // sessions [[date, epoch of 9:30, [[n, o, h, l, c], ...]], ...] -> candles of `min` minutes
@@ -196,7 +214,7 @@ function mergeToday(bars, today) {
 const FRAME_NAMES = { 0: 'daily', 240: '4 hour', 60: '1 hour', 30: '30 minute', 15: '15 minute' };
 // each candle size keeps its own range; these are the ranges it starts with
 const RANGES = { 0: 250, 240: 126, 60: 21, 30: 21, 15: 5 };
-const opt = Object.assign({ frame: 0, areas: true, strong: false, wicks: true, by: 'time' }, (() => {
+const opt = Object.assign({ frame: 0, areas: true, strong: false, wicks: true, avg: true, by: 'time' }, (() => {
     try { return JSON.parse(localStorage.getItem('bigPicture')) || {}; } catch (_) { return {}; } })());
 if (!(opt.frame in FRAME_NAMES)) opt.frame = 0;
 opt.ranges = { ...RANGES, ...(opt.range != null ? { 0: opt.range } : {}), ...opt.ranges };
@@ -205,7 +223,7 @@ const keep = () => { try { localStorage.setItem('bigPicture', JSON.stringify(opt
 
 // daily: [date, o, h, l, c]; sessions: the days in 15-minute candles (null until wanted);
 // bars: the candles on the chart, byDay: those by date
-let daily = [], sessions = null, bars = [], byDay = new Map(), byTime = new Map(), saved = [], areas = [], asof = null, hot = null, chart, series, draw;
+let daily = [], sessions = null, bars = [], byDay = new Map(), byTime = new Map(), saved = [], areas = [], asof = null, hot = null, chart, series, avgLine, draw;
 
 // Eastern 24-hour or Pacific 12-hour, the dashboard's own setting
 const CLOCKS = { et: { tz: 'America/New_York', hour12: false, tag: 'ET', name: 'ET 24h' }, pt: { tz: 'America/Los_Angeles', hour12: true, tag: 'PT', name: 'PT 12h' } };
@@ -288,6 +306,9 @@ function build() {
         timeScale: { borderColor: '#1e1e2e', rightOffsetPixels: 142, minBarSpacing: 0.05,
                      tickMarkFormatter: (t, type) => typeof t !== 'number' ? null : type >= 3 ? timeText(t) : dayText(new Date(t * 1000).toISOString().slice(0, 10), type === 2 ? { month: 'short', day: 'numeric' } : type === 1 ? { month: 'short' } : { year: 'numeric' }) },
     });
+    // under the candles, and never what sets the price axis: far from price it would flatten them
+    avgLine = chart.addSeries(L.LineSeries, { color: '#c08cff', lineWidth: 2, priceLineVisible: false,
+        crosshairMarkerVisible: false, autoscaleInfoProvider: () => null });
     series = chart.addSeries(L.CandlestickSeries, { upColor: '#00ff88', downColor: '#ff4466', borderVisible: false,
         wickUpColor: '#00ff88', wickDownColor: '#ff4466', priceLineColor: '#00d4ff', priceFormat: { type: 'price', precision: 2, minMove: 0.01 } });
     draw = new AreaDraw();
@@ -346,6 +367,17 @@ function showDay(b) {
     $('ohlc').textContent = `${day}${opt.frame ? ` ${timeText(b[0])} ${CLOCKS[clock].tag}` : ''}   O ${f2(b[1])}   H ${f2(b[2])}   L ${f2(b[3])}   C ${f2(b[4])}   range ${(b[2] - b[3]).toFixed(1)}`;
 }
 
+// the 200-day average at these candles, each with its own day's; `all`: draw the line anew
+let avgOf = new Map();
+function showAverage(candles, all) {
+    avgOf = dayAverage(daily, AVG_DAYS);
+    const points = candles.filter(b => avgOf.has(dayOf(b))).map(b => ({ time: b[0], value: avgOf.get(dayOf(b)) }));
+    if (all) avgLine.setData(points); else points.forEach(p => avgLine.update(p));
+    avgLine.applyOptions({ visible: opt.avg });
+    const last = daily[daily.length - 1], avg = last && avgOf.get(last[0]);
+    $('avg').textContent = opt.avg && avg ? averageText(last[4], avg) : '';
+}
+
 function showSpot() {
     const b = daily[daily.length - 1], prev = daily[daily.length - 2];     // against yesterday's close, whatever the candles
     if (!b) return;
@@ -364,6 +396,7 @@ function buttons() {
     $('areas-btn').classList.toggle('active', opt.areas);
     $('strong-btn').classList.toggle('active', opt.strong);
     $('wick-btn').classList.toggle('active', opt.wicks);
+    $('avg-btn').classList.toggle('active', opt.avg);
     document.querySelectorAll('[data-by]').forEach(b => b.classList.toggle('active', b.dataset.by === opt.by));
 }
 const note = () => { $('status').textContent = `${asof ? `areas as of ${mdy(asof)}${todayIn ? ' + today so far' : ''}` : 'no saved areas'} · ${FRAME_NAMES[opt.frame]} candles${bars.length ? ` since ${mdy(dayOf(bars[0]))}` : ''}`; };
@@ -398,6 +431,7 @@ function setBars(fit) {
     byTime = new Map(); byDay = new Map(); index(bars); hot = null; $('tip').style.display = 'none';
     chart.applyOptions({ timeScale: { timeVisible: !!opt.frame, secondsVisible: false } });
     series.setData(bars.map(candle));
+    showAverage(bars, true);
     draw.redraw(); showSpot(); showDay(bars[bars.length - 1]); note(); buttons();
     $('msg').style.display = bars.length ? 'none' : 'flex';
     if (!bars.length) $('msg').textContent = 'No candles saved yet.';
@@ -456,6 +490,7 @@ function updateToday(j) {
     [bars, news] = mergeToday(bars, opt.frame ? (j.steps ? frameBars([j.steps], opt.frame) : []) : j.bar ? [j.bar] : []);
     index(news);
     news.forEach(b => series.update(candle(b)));
+    showAverage(news, false);
     showSpot();
     if (!onCandle) showDay(bars[bars.length - 1]);
 }
@@ -501,6 +536,7 @@ $('by').addEventListener('click', e => {
     if (opt.by === 'wicks' && !sessions && daily.length)                  // on daily candles they aren't here yet
         get('?intraday=1').then(days => { sessions = sessions || days; updateAreas(todayIn); }, () => {});
 });
+$('avg-btn').onclick = () => { opt.avg = !opt.avg; keep(); buttons(); showAverage([], false); };
 $('wick-btn').onclick = () => { opt.wicks = !opt.wicks; keep(); buttons(); draw.redraw(); };
 $('strong-btn').onclick = () => { opt.strong = !opt.strong; hot = null; keep(); buttons(); draw.redraw(); };
 

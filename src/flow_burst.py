@@ -10,6 +10,10 @@ EXPERIMENTAL. 40 days, 10/14-12/28/2026 (tools/flow_burst_test.py, rerun weekly)
 had already gone ~8 pts the burst's way in 95%, and was further that way 15 min later in 60%
 (+2.9 ±2.2 pts; +2.2 ±1.9 getting in a minute later). From a calm price: 23 flags, a coin flip.
 
+Not announced, and off on the pages unless switched on: nearly all of a burst comes from trades whose
+side is an estimate (30 days to 12/31/2026: 1 of 163 bursts had half its flow from trades with a
+known side, and ~40% came in matching sizes, as the parts of one order do).
+
 Saved per day in data/flow_bursts_SPX_<date>.json with SPX's move 5 / 15 / 30 min after each.
 A day without a file (before 12/29/2026) is worked out from its saved flow and SPX's bars.
 """
@@ -35,7 +39,7 @@ SHARE     = 0.25       # the smaller side is named too from this share of the bu
 
 _lock = threading.Lock()
 _state = {'day': None, 'flags': []}
-_push = _notify = _closes = None
+_push = _closes = None
 
 
 # ── the rule (the live flags, past days and the weekly test all use this) ────────────────
@@ -153,7 +157,7 @@ def check(now: float, series: dict, close: dict, data_dir: str | None = None, bi
 
 
 def text(f: dict) -> tuple:
-    """(title, line) of the notification"""
+    """(title, line) of the note on the page"""
     b = abs(f['flow']) / 1e9
     size = f'${b:.1f}B' if b >= 1 else f'${b * 1000:.0f}M'
     title = f"{'▲ BULLISH' if f['dir'] > 0 else '▼ BEARISH'} flow: {f['what']}"
@@ -162,10 +166,10 @@ def text(f: dict) -> tuple:
     return title, f"0DTE {size} in 5 min, {f['mult']:.1f}x normal today. SPX {f['spot']:.2f}, {moved}.{one}"
 
 
-def configure(push, notify, closes):
-    """push(dict): to the pages. notify(title, line): Windows. closes(): {minute: SPX} today."""
-    global _push, _notify, _closes
-    _push, _notify, _closes = push, notify, closes
+def configure(push, closes):
+    """push(dict): to the pages. closes(): {minute: SPX} today."""
+    global _push, _closes
+    _push, _closes = push, closes
 
 
 def loop():
@@ -181,7 +185,6 @@ def loop():
                 continue
             for f in check(now, series, _closes()):
                 title, line = text(f)
-                _notify(title, line)
                 _push({'type': 'flow_burst', **f, 'title': title, 'line': line})
                 print(f"[flow_burst] {'UP' if f['dir'] > 0 else 'DOWN'}: {f['what']} | {line}")   # plain letters: any console can print it
         except Exception as e:

@@ -130,3 +130,15 @@ const wicked = [{ ...long, wicks: 12, wicks_since: '2026-01-26' }, { ...light, w
 assert.deepStrictEqual(wicked.map(a => [strengthText(a, 'wicks'), weight(a, wicked, 'wicks')]), [['12w', 0], ['30w', 1]]);
 assert.strictEqual(strengthText(long, 'wicks'), '×9');
 console.log('big picture: ok');
+
+// ── the 200-day average ──
+const AV = script.match(/\/\/ ── AVERAGE START[^\n]*\n([\s\S]*?)\/\/ ── AVERAGE END ──/)[1];
+const { dayAverage, averageText } = new Function(AV + '\nreturn { dayAverage, averageText };')();
+const closes = [10, 20, 30, 50, 90].map((c, i) => [`d${i}`, 0, 0, 0, c]);
+assert.deepStrictEqual([...dayAverage(closes, 3)], [['d2', 20], ['d3', 100 / 3], ['d4', 170 / 3]]);     // none before the third day
+assert.strictEqual(dayAverage(closes.slice(0, 2), 3).size, 0);
+const long200 = Array.from({ length: 900 }, (_, i) => [`x${i}`, 0, 0, 0, 1000 + 137 * Math.sin(i) + i]), av = dayAverage(long200, 200);
+for (const i of [199, 200, 511, 899]) assert(Math.abs(av.get(`x${i}`) - long200.slice(i - 199, i + 1).reduce((a, b) => a + b[4], 0) / 200) < 1e-6);
+assert.strictEqual(averageText(7242.46, 7404.12), '200-DAY 7404.12 · SPX 161.7 below');
+assert.strictEqual(averageText(7404.12, 7404.12), '200-DAY 7404.12 · SPX 0.0 above');
+console.log('200-day average: ok');

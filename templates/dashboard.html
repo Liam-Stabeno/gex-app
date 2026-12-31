@@ -507,8 +507,6 @@
         .flow-dir                    { font-weight: bold; letter-spacing: 1px; }
         .flow-row.bullish .flow-dir         { color: #00ff88; }
         .flow-row.bearish .flow-dir         { color: #ff4444; }
-        .flow-row.bullish .flow-dir.likely  { color: #00ff88; opacity: 0.5; }
-        .flow-row.bearish .flow-dir.likely  { color: #ff4444; opacity: 0.5; }
         .flow-vol        { color: #ccc; }
         .flow-notional   { font-weight: bold; font-size: 0.75rem; margin-left: auto; }
         .flow-row.bullish .flow-notional { color: #00cc55; }
@@ -677,7 +675,7 @@
     <div class="section-label">PRICE</div>
     <div class="grid" id="price-grid"></div>
 
-    <div class="section-label">OPTIONS FLOW</div>
+    <div class="section-label" title="Big options trades. BUY / SELL and green / red only when the side is known, which is rare: nearly every trade this big is part of a multi-part order.">OPTIONS FLOW</div>
     <div id="flow-feed"></div>
 
     <div class="section-label">CUMULATIVE DEALER DELTA · Δ FLOW<span class="kd-compare">customer delta bought = what dealers must buy to hedge · every streamed trade, bought at the ask / sold at the bid, x delta · moves with price, doesn't lead it</span></div>
@@ -1139,8 +1137,8 @@
                     <button class="tf-btn" data-keystrikes="on">On</button>
                     <button class="tf-btn" data-keystrikes="off">Off</button>
                     <span title="The arrows on the candles. Each button switches its own on or off.">ARROWS</span>
-                    <button class="tf-btn" data-arrows="flow" title="Flow arrows: one per big options trade, the way it leans. Green up = calls bought or puts sold, red down = puts bought or calls sold, faded = side not certain.">Flow</button>
-                    <button class="tf-btn" data-arrows="burst" title="Burst arrows, in gold: 5 minutes of 0DTE buying or selling at 2.5x today's normal or more. Experimental: price has usually moved already.">Bursts</button>
+                    <button class="tf-btn" data-arrows="flow" title="Flow arrows, only for a big options trade whose side is KNOWN: a single trade exactly at the bid or ask, with no other part of an order near it. Green up = calls bought or puts sold, red down = puts bought or calls sold. Expect hardly any: none of the 672 big trades of 10/29 to 12/31/26 qualified.">Flow</button>
+                    <button class="tf-btn" data-arrows="burst" title="Burst arrows, in gold: 5 minutes of 0DTE buying or selling at 2.5x today's normal or more. The direction is an ESTIMATE, so they are off until you switch them on. Price has usually moved already.">Bursts</button>
                     <span title="Saty Mahajan's indicators (satyland.com), at their default settings. In our test on SPX and SPY none of them said which way price goes next: for reading the chart, not signals.">SATY</span>
                     <button class="tf-btn" data-saty="ribbon" title="Pivot Ribbon: averages of the last 8, 13, 21, 48 and 200 candles. Green / red cloud: 8 against 21. Blue / orange cloud: 13 against 48. Thin line: 200. White arrow: 13 crossed 48.">Ribbon</button>
                     <button class="tf-btn" data-saty="candles" title="Candle colours: green up and red down on their own side of the 48 average, blue = down candle above it, orange = up candle below it, gray = compression (a quiet stretch)">Candles</button>
@@ -4799,32 +4797,10 @@
         function addFlowAlert(a) {
             const feed = document.getElementById('flow-feed');
 
-            // Re-derive direction_certain from bid/ask/last if missing (old saved alerts)
-            if (a.direction && a.direction_certain === undefined) {
-                const bid = a.bid || 0, ask = a.ask || 0, last = a.last || 0;
-                if (last > 0 && ask > 0 && bid < ask) {
-                    const spread = ask - bid;
-                    a.direction_certain = last >= ask || last <= bid
-                        ? true
-                        : (last >= ask - spread * 0.20 || last <= bid + spread * 0.20)
-                            ? false : null;
-                    if (a.direction_certain === null) a.direction = null;
-                } else {
-                    a.direction_certain = false;
-                }
-            }
-
-            // Determine bullish/bearish only when direction is confirmed
-            // PUT BUY  = bearish, PUT SELL  = bullish
-            // CALL BUY = bullish, CALL SELL = bearish
-            const isBullish = (a.side === 'call' && a.direction === 'BUY') ||
-                              (a.side === 'put'  && a.direction === 'SELL');
-            const isBearish = (a.side === 'put'  && a.direction === 'BUY') ||
-                              (a.side === 'call' && a.direction === 'SELL');
-            // Certain direction → full color; likely → muted via neutral row + dimmed badge
-            const sentiment = !a.direction ? 'neutral'
-                            : !a.direction_certain ? 'neutral'
-                            : isBullish ? 'bullish' : 'bearish';
+            // Which way it leans only when its side is known (streamer.side_known): almost never, as
+            // nearly every trade this big is part of a multi-part order
+            const known = !!(a.known && a.direction);
+            const sentiment = !known ? 'neutral' : (a.side === 'call') === (a.direction === 'BUY') ? 'bullish' : 'bearish';
 
             // Total premium spent: contracts × price × $100 multiplier
             // Use last if available, fall back to mid if last is 0
@@ -4865,7 +4841,7 @@
                     <span class="flow-strike">${a.strike}</span>
                     <span class="flow-side ${a.side}">${a.side.toUpperCase()}</span>
                     ${badge}
-                    ${a.direction ? `<span class="flow-dir ${a.direction}${a.direction_certain ? '' : ' likely'}">${a.direction_certain ? a.direction : '~' + a.direction}</span>` : ''}
+                    ${known ? `<span class="flow-dir ${a.direction}">${a.direction}</span>` : ''}
                     <span class="flow-vol">+${(a.volume_delta||0).toLocaleString()} contracts</span>
                     <span class="flow-price">${price}</span>
                     <span class="flow-delta">δ${Math.abs(a.delta || 0.5).toFixed(2)}</span>
@@ -4889,11 +4865,12 @@
         let _flowBursts = [];      // flagged bursts of 0DTE flow (src/flow_burst.py), today's or the replayed day's
 
         // which arrows the price chart draws (the ARROWS buttons)
-        const _arrowsOn = { flow: true, burst: true };
-        try { Object.assign(_arrowsOn, JSON.parse(localStorage.getItem('arrows') || '{}')); } catch (_) {}
+        // Bursts are off until switched on: their direction is an estimate (src/flow_burst.py)
+        const _arrowsOn = { flow: true, burst: false };
+        try { Object.assign(_arrowsOn, JSON.parse(localStorage.getItem('arrowsShown') || '{}')); } catch (_) {}
         function setArrows(kind, on) {
             _arrowsOn[kind] = on;
-            try { localStorage.setItem('arrows', JSON.stringify(_arrowsOn)); } catch (_) {}
+            try { localStorage.setItem('arrowsShown', JSON.stringify(_arrowsOn)); } catch (_) {}
             document.querySelectorAll('[data-arrows]').forEach(b => b.classList.toggle('active', _arrowsOn[b.dataset.arrows]));
             applyFlowMarkers();
         }
@@ -4903,11 +4880,12 @@
             if (!_replayDate) { _flowBursts = list; applyFlowMarkers(); }
         }
 
-        // a new one: its arrow on the chart and a note on the page (Windows shows its own)
+        // a new one: its arrow on the chart and a note on the page (only with Bursts switched on)
         function addFlowBurst(f) {
             if (_replayDate) return;
             _flowBursts.push(f);
             applyFlowMarkers();
+            if (!_arrowsOn.burst) return;
             document.getElementById('burst-note')?.remove();
             const el = document.createElement('div');
             el.id = 'burst-note';
@@ -5188,41 +5166,14 @@
             entry.markersPrimitive.setMarkers(flowM);
         }
 
-        // One arrow per flow alert, the way the trade leans: calls bought / puts sold = up,
-        // puts bought / calls sold = down. A mid print (no side) gets none, and a "likely"
-        // side (near the bid or ask, not at it) is faded, as in the flow feed. Two legs of one
-        // vertical spread (same type and expiry, same size within 10%, within a minute, opposite
-        // or unknown sides) are one arrow, read from the leg nearer the money. The text says
-        // 0DTE or NEXT (the next expiration) and the strike.
+        // One arrow per flow alert whose side is known, the way it leans: calls bought / puts sold =
+        // up, puts bought / calls sold = down. No arrow for a guess. The text says 0DTE or NEXT
+        // (the next expiration) and the strike.
         function _flowSignals(alerts) {
-            const lean = a => (a.side === 'call') === (a.direction === 'BUY') ? 1 : -1;
-            const exp  = a => a.is_0dte ? '0DTE' : 'NEXT';
-            const cp   = a => a.side === 'call' ? 'C' : 'P';
-            const list = [...alerts].sort((a, b) => (a.time || 0) - (b.time || 0));
-            const used = new Set(), out = [];
-            for (let i = 0; i < list.length; i++) {
-                if (used.has(i)) continue;
-                const a = list[i];
-                let j = i + 1;
-                for (; j < list.length && (list[j].time || 0) - (a.time || 0) <= 60; j++) {
-                    const b = list[j];
-                    if (!used.has(j) && b.side === a.side && !!b.is_0dte === !!a.is_0dte && b.strike !== a.strike
-                        && Math.abs(b.volume_delta - a.volume_delta) <= 0.1 * Math.max(a.volume_delta, b.volume_delta)
-                        && !(a.direction && a.direction === b.direction)) break;
-                }
-                if (j >= list.length || (list[j].time || 0) - (a.time || 0) > 60) {
-                    if (a.direction) out.push({ time: a.time, dir: lean(a), sure: !!a.direction_certain,
-                                                text: `${exp(a)} ${a.strike}${cp(a)}` });
-                    continue;
-                }
-                used.add(j);
-                const b = list[j];
-                const [near, far] = Math.abs(a.delta || 0) >= Math.abs(b.delta || 0) ? [a, b] : [b, a];
-                const dir = near.direction ? lean(near) : far.direction ? -lean(far) : 0;
-                if (dir) out.push({ time: a.time, dir, sure: !!(near.direction ? near : far).direction_certain,
-                                    text: `${exp(a)} ${near.strike}/${far.strike}${cp(a)} spread` });
-            }
-            return out;
+            return alerts.filter(a => a.known && a.direction).map(a => ({
+                time: a.time, dir: (a.side === 'call') === (a.direction === 'BUY') ? 1 : -1,
+                text: `${a.is_0dte ? '0DTE' : 'NEXT'} ${a.strike}${a.side === 'call' ? 'C' : 'P'}`,
+            }));
         }
 
         function _buildFlowMarkerData(candles) {
@@ -5242,7 +5193,7 @@
                 const up = f.dir > 0;
                 return {
                     time:     nearestTo(t),
-                    color:    up ? (f.sure ? '#00ff88' : '#2f8a5e') : (f.sure ? '#ff4444' : '#8f3a3a'),
+                    color:    up ? '#00ff88' : '#ff4444',
                     shape:    up ? 'arrowUp' : 'arrowDown',
                     position: up ? 'belowBar' : 'aboveBar',
                     text:     f.text,
@@ -6082,7 +6033,7 @@
     if (RP_SOLO) {                           // the strike range and zoom mean nothing over time
       document.getElementById('rp-range-box').style.display = total ? 'none' : '';
       document.getElementById('rp-hint').textContent = !total ? RP_SOLO_HINT
-        : w === 'session' ? 'every strike added up · running total since the open' : `every strike added up · one bar = ${windowLabel(w)} · faint bar = still filling · gold arrow = burst flagged`;
+        : w === 'session' ? 'every strike added up · running total since the open' : `every strike added up · one bar = ${windowLabel(w)} · faint bar = still filling${burstsOn() ? ' · gold arrow = burst flagged' : ''}`;
     }
     document.getElementById(`rp-win-${i}`).title = total ? 'Bar size (Session: the running total)' : 'Time frame';
     if (total) return renderTotal(i);
@@ -6164,13 +6115,16 @@
     if (rpLast) renderRollingProfile(rpLast);
   }
 
+  // Burst arrows are estimates: here only with the price chart's Bursts button on
+  const burstsOn = () => { try { return !!JSON.parse(localStorage.getItem('arrowsShown') || '{}').burst; } catch (_) { return false; } };
+
   // Total's data, only while a chart shows it
   async function fetchFlow() {
     try {
       const [flow, price, flags] = await Promise.all([`/api/delta_flow/0dte`, `/api/price/${RP_SYMBOL}`, `/api/flow_bursts`]
         .map(u => fetch(u).then(r => (r.ok ? r.json() : null))));
       if (!flow) return;
-      rpFlow = { ...flow, price: price || (rpFlow && rpFlow.price) || [], flags: flags || [] };
+      rpFlow = { ...flow, price: price || (rpFlow && rpFlow.price) || [], flags: burstsOn() ? flags || [] : [] };
       rpCols.forEach((c, i) => { if (c.m === 'total') renderColumn(i); });
     } catch (e) { console.warn('[rolling profile] flow', e); }
   }

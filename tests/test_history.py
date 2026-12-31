@@ -191,6 +191,46 @@ def test_a_pass_that_never_got_the_lock_is_not_marked_done(monkeypatch, tmp_path
     assert run_history_loop(monkeypatch, tmp_path, clock) == []
 
 
+def test_an_evening_list_is_checked_again_after_the_wait_for_the_lock(monkeypatch, tmp_path):
+    """2026-12-30: another pull held the lock from 17:15 on; the evening pass had made its list
+    before the wait, and would have asked again for what was saved meanwhile."""
+    import background
+    from datetime import date, datetime
+    clock, day, d = datetime(2026, 11, 11, 17, 20, tzinfo=background._ET), "2026-11-11", str(tmp_path)
+    monkeypatch.setattr(background, "_DATA_DIR", d)
+    full, short, early, unknown = [f"SPXW  261113C0{k}000" for k in (7600, 7610, 7620, 7630)]
+    con = lambda s: [s, "2026-11-13", int(s[13:]) / 1000, "call"]
+    oh.save_rest(date(2026, 11, 11), [con(s) for s in (full, short, early, unknown)], d)
+    oh.save_volumes(date(2026, 11, 11), {full: 5, short: 6, early: 5}, d)
+    t = oh.trading_day_ms(date(2026, 11, 11))[0] // 1000 + 60
+    oh.save_bars({day: [[t, *con(s), 1.0, 1.0, 1.0, 1.0, 5] for s in (full, short, early, unknown)]}, d)
+    old = oh.trading_day_ms(date(2026, 11, 10))[0]
+    monkeypatch.setattr(oh, "short_since", lambda *a, **k: {early: old})        # an earlier day lacks bars of it
+    pulled = run_history_loop(monkeypatch, tmp_path, clock)
+    assert [p[0] for p in pulled] == [[short, early, unknown]], "only what is still missing"
+    assert "rest:done" in background._history_done(day)
+
+
+def test_the_pull_before_expiry_also_asks_for_yesterdays_late_trades(monkeypatch, tmp_path):
+    """Trades after 16:15 come out overnight; the evening recheck is too late for a contract
+    that expires today."""
+    import background
+    from datetime import date, datetime
+    clock, prev, d = datetime(2026, 11, 11, 15, 53, tzinfo=background._ET), date(2026, 11, 10), str(tmp_path)
+    late, whole = "SPXW  261111C07600000", "SPXW  261111P07600000"
+    con = lambda s: [s, "2026-11-11", 7600.0, "call" if s[12] == "C" else "put"]
+    oh.save_volumes(prev, {late: 6, whole: 5}, d)
+    t = oh.trading_day_ms(prev)[0] // 1000 + 60
+    oh.save_bars({"2026-11-09": [[t, *con(s), 1.0, 1.0, 1.0, 1.0, 5] for s in (late, whole)]}, d)
+    seen = {}
+    real = oh.short_since
+    monkeypatch.setattr(oh, "short_since", lambda *a: seen.update(real(*a)) or seen)
+    pulled = run_history_loop(monkeypatch, tmp_path, clock)
+    assert [p[0] for p in pulled] == [["SPXW  C7600"]] and pulled[0][1] == oh.trading_day_ms(date(2026, 11, 11))[0]
+    assert seen == {late: oh.trading_day_ms(prev)[0]}, "only the one that is short, from its day's start"
+    assert "0dte:done" in background._history_done("2026-11-11")
+
+
 def test_save_bars_keeps_rows_of_an_already_gzipped_day(tmp_path):
     import gzip as gz
     import sys as _sys
@@ -405,7 +445,7 @@ def test_the_loop_finishes_yesterdays_pass_in_the_morning(monkeypatch, tmp_path)
     oh.save_rest(date(2026, 11, 10), [("GONE", "2026-11-10", 1.0, "call"), ("LEFT", "2026-11-12", 2.0, "put")], str(tmp_path))
     clock = datetime(2026, 11, 11, 7, 0, tzinfo=background._ET)
     pulled = run_history_loop(monkeypatch, tmp_path, clock, catch_up=True)
-    assert pulled == [(["LEFT"], oh.day_range_ms(date(2026, 11, 10))[0])], "only what was left, for that day"
+    assert pulled == [(["LEFT"], oh.trading_day_ms(date(2026, 11, 10))[0])], "only what was left, for that day"
     assert {"prices:done", "rest:done"} <= background._history_done("2026-11-10")
     assert run_history_loop(monkeypatch, tmp_path, clock, catch_up=True) == [], "finished: not again"
 
@@ -419,6 +459,195 @@ def test_missed_contracts_leaves_out_what_is_saved_or_never_traded(tmp_path, mon
     (tmp_path / "option_chain_SPX_2026-12-22.csv").write_text(
         "root,expiry,strike,side,volume\nSPXW,2026-12-28,7300,call,4\nSPXW,2026-12-28,7310,call,0\n"
         "SPXW,2026-12-28,7320,call,9\n", encoding="utf-8")
-    oh.save_bars({"2026-12-22": [[100, listed[2][0], "2026-12-28", 7320.0, "call", 1, 1, 1, 1, 9]]}, str(tmp_path))
+    at = oh.day_range_ms(date(2026, 12, 22))[0] // 1000 + 10 * 3600
+    oh.save_bars({"2026-12-22": [[at, listed[2][0], "2026-12-28", 7320.0, "call", 1, 1, 1, 1, 9]]}, str(tmp_path))
     assert [c[1:3] for c in oh.missed_contracts(date(2026, 12, 22), str(tmp_path))] == \
         [("2026-12-28", 7300.0), ("2027-03-19", 7300.0)], "traded, or past the chain's reach"
+    oh.save_bars({"2026-12-22": [[at + 60, listed[0][0], "2026-12-28", 7300.0, "call", 1, 1, 1, 1, 3]]}, str(tmp_path))
+    assert ("2026-12-28", 7300.0) in [c[1:3] for c in oh.missed_contracts(date(2026, 12, 22), str(tmp_path))], "3 of 4 saved"
+
+
+# ── Check what is saved first, ask only for what is missing ──────────────────────────────
+def _ms(day, h, m=0):
+    from datetime import datetime
+    return int(datetime(*map(int, day.split("-")), h, m, tzinfo=oh.ET).timestamp() * 1000)
+
+
+def _bars(*at):
+    """[(day, hour, minute, volume)] as Schwab's candles"""
+    return [{"datetime": _ms(d, h, m), "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": v} for d, h, m, v in at]
+
+
+def _rows(sym, *at):
+    out = {}
+    for b in _bars(*at):
+        from datetime import datetime
+        d = datetime.fromtimestamp(b["datetime"] / 1000, oh.ET).date().isoformat()
+        out.setdefault(d, []).append([b["datetime"] // 1000, *oh.contract_of(sym), 1.0, 1.0, 1.0, 1.0, b["volume"]])
+    return out
+
+
+A, B, C = "SPXW  270115C07400000", "SPXW  270115P07300000", "SPX   270115C07500000"
+
+
+def test_a_trading_day_starts_the_evening_before():
+    from datetime import date
+    assert oh.trading_day_ms(date(2026, 12, 29)) == (_ms("2026-12-28", 20), _ms("2026-12-29", 18))
+    assert oh.trading_day_ms(date(2026, 12, 28))[0] == _ms("2026-12-24", 20), "over the weekend and Christmas"
+    assert oh.contract_of(A) == (A, "2027-01-15", 7400.0, "call") and oh.contract_of(C)[1:] == ("2027-01-15", 7500.0, "call")
+
+
+def test_saved_volume_counts_overnight_trades_once(tmp_path):
+    from datetime import date
+    days, d = [date(2026, 12, 28), date(2026, 12, 29)], str(tmp_path)
+    oh.save_bars(_rows(A, ("2026-12-28", 10, 0, 5), ("2026-12-28", 16, 30, 1), ("2026-12-28", 21, 0, 2), ("2026-12-29", 3, 0, 4), ("2026-12-29", 21, 0, 9)), d)
+    import gzip
+    for x in ("28", "29"):                                         # archived, then merged again: the .csv repeats the .gz
+        p = tmp_path / f"option_trade_bars_SPX_2026-12-{x}.csv"
+        with gzip.open(str(p) + ".gz", "wb") as f:
+            f.write(p.read_bytes())
+    assert oh.saved_volumes(days, d) == {days[0]: {A: 6}, days[1]: {A: 6}}, "21:00 and 3:00 are the next day's"
+    assert oh.saved_volumes([], d) == {}
+
+
+def test_the_evening_pass_asks_only_for_what_is_missing(tmp_path, monkeypatch):
+    from datetime import date
+    mon, tue, d = date(2026, 12, 28), date(2026, 12, 29), str(tmp_path)
+    today = {A: 7, B: 3, "SPXW  261229C07400000": 50}
+
+    def listed(band, traded_only=False, volumes=None):
+        volumes.update(today)
+        return [(*oh.contract_of(s), "W") for s in today], 7400.0
+    monkeypatch.setattr(oh, "all_listed_contracts", listed)
+    oh.save_volumes(mon, {A: 4, C: 10, B: 2, "SPXW  261229C07400000": 1}, d)
+    oh.save_bars(_rows(A, ("2026-12-29", 10, 0, 7), ("2026-12-28", 10, 0, 4)), d)
+    oh.save_bars(_rows(C, ("2026-12-28", 10, 0, 9)), d)             # one of Monday's trades came out overnight
+    oh.save_bars(_rows(B, ("2026-12-28", 10, 0, 1)), d)
+    assert [c[0] for c in oh.evening_list(tue, [mon], d)] == [B, C], "A is complete, the 0DTE expired"
+    assert oh.load_volumes(tue, d) == today
+    assert oh.short_since(tue, [mon], d) == {C: oh.trading_day_ms(mon)[0], B: oh.trading_day_ms(mon)[0]}
+    assert [c[0] for c in oh.evening_list(tue, [], d)] == [B] and oh.short_since(tue, [], d) == {}
+    asked = []
+    monkeypatch.setattr(oh, "fetch_bars", lambda sym, a, b, *k: asked.append((sym, a)) or [])
+    monkeypatch.setattr(oh, "get_access_token", lambda *a, **k: "t")
+    oh.pull_rest(tue, [oh.contract_of(B), oh.contract_of("SPXW  270115C07000000")], 1, rate=0, data_dir=d, starts=oh.short_since(tue, [mon], d))
+    assert asked == [(B, oh.trading_day_ms(mon)[0]), ("SPXW  270115C07000000", oh.trading_day_ms(tue)[0])]
+
+
+def test_an_earlier_day_is_rechecked_once(tmp_path, monkeypatch):
+    import background
+    from datetime import date, datetime
+    monkeypatch.setattr(background, "_DATA_DIR", str(tmp_path))
+    for day in ("2026-11-09", "2026-11-10"):
+        background._history_mark(day, "rest:done")
+    oh.save_volumes(date(2026, 11, 10), {A: 5}, str(tmp_path))
+    assert background._recheck_days(date(2026, 11, 11)) == [date(2026, 11, 10)], "11/09 kept no volumes to compare with"
+    pulled = run_history_loop(monkeypatch, tmp_path, datetime(2026, 11, 11, 17, 20, tzinfo=background._ET))
+    assert pulled[0][0] == ["SPXW  C7700", A]
+    assert "recheck:done" in background._history_done("2026-11-10") and background._recheck_days(date(2026, 11, 11)) == []
+
+
+def test_fill_missing_checks_each_contract_before_asking_for_minutes(tmp_path, monkeypatch):
+    from datetime import date
+    days, d, asked = [date(2026, 12, 24), date(2026, 12, 28), date(2026, 12, 29)], str(tmp_path), []
+    daily = {A: _bars(("2026-12-28", 1, 0, 6), ("2026-12-29", 1, 0, 5)), B: _bars(("2026-12-29", 1, 0, 3)), C: None}
+    minutes = {A: _bars(("2026-12-28", 3, 0, 2), ("2026-12-28", 10, 0, 4))}
+
+    def fetch(sym, a, b, token=None, size="1m"):
+        asked.append((sym, size, a, b))
+        return daily[sym] if size == "1d" else minutes[sym]
+    monkeypatch.setattr(oh, "fetch_bars", fetch)
+    oh.save_bars(_rows(A, ("2026-12-28", 10, 0, 4), ("2026-12-29", 10, 0, 5)), d)
+    oh.save_bars(_rows(B, ("2026-12-29", 10, 0, 3)), d)
+    s = oh.fill_missing([oh.contract_of(x) for x in (A, B, C)], days, rate=0, data_dir=d)
+    assert [x[:2] for x in asked] == [(A, "1d"), (A, "1m"), (B, "1d"), (C, "1d")], "B's minutes add up already"
+    assert asked[1][2:] == oh.trading_day_ms(days[1]), "only the day that is short"
+    assert s == {"checked": 2, "short": 1, "failed": 1, "minutes added": 1, "daily added": 3}
+    asked.clear()
+    assert oh.fill_missing([oh.contract_of(A)], days, rate=0, data_dir=d)["short"] == 0 and len(asked) == 1, "now complete"
+    assert oh.fill_missing([oh.contract_of(A)], [], rate=0, data_dir=d)["checked"] == 0 and len(asked) == 1
+
+
+def test_finished_sessions():
+    from datetime import date, datetime
+    at = lambda d, h: datetime(2026, 12, d, h, tzinfo=oh.ET)  # noqa: E731
+    assert oh.finished_sessions(5, at(29, 17)) == [date(2026, 12, 24), date(2026, 12, 28)]
+    assert oh.finished_sessions(2, at(29, 18)) == [date(2026, 12, 28), date(2026, 12, 29)]
+
+
+def _save_day(ph, sym, day, first, last, step=1, interval="1m"):
+    ph.append_new(sym, [{"datetime": _ms(day, 0) + m * 60_000, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 0}
+                        for m in range(first, last + 1, step)], interval)
+
+
+def test_prices_are_asked_for_only_from_where_they_are_missing(tmp_path, monkeypatch):
+    import market_history as mh
+    from datetime import datetime
+    monkeypatch.setattr(mh.ph, "DATA_DIR", str(tmp_path))
+    now = datetime(2026, 12, 29, 20, 0, tzinfo=oh.ET)
+    since = lambda i="1m", n=now: mh.missing_since("$VIX", i, 6, n)  # noqa: E731
+    assert since() == int((now.timestamp() - 6 * 86_400) * 1000), "nothing saved: all of it"
+    for day in ("2026-12-21", "2026-12-22", "2026-12-23", "2026-12-28", "2026-12-29"):
+        _save_day(mh.ph, "$VIX", day, 570, 975)
+    assert since() == _ms("2026-12-23", 20), "a session with no bars: from the evening before"
+    _save_day(mh.ph, "$VIX", "2026-12-24", 570, 795)
+    assert since() is None, "complete; an early close has fewer"
+    assert since(n=datetime(2026, 12, 30, 9, 0, tzinfo=oh.ET)) is None, "before the open"
+    assert since(n=datetime(2026, 12, 30, 11, 0, tzinfo=oh.ET)) == _ms("2026-12-29", 20), "today's"
+    _save_day(mh.ph, "$VIX", "2026-12-30", 570, 700)
+    assert since(n=datetime(2026, 12, 31, 9, 0, tzinfo=oh.ET)) == _ms("2026-12-29", 20), "cut off at 11:40"
+
+
+def test_price_bars_that_schwab_hands_out_late_are_asked_for_again(tmp_path, monkeypatch):
+    """2026-12-30: the index bars after 16:00 weren't out a day later, and SPY's before 7:00 are
+    left out of the first day of an answer. Asked from the newest bar on, both were lost."""
+    import market_history as mh
+    from datetime import datetime
+    monkeypatch.setattr(mh.ph, "DATA_DIR", str(tmp_path))
+    since = lambda s, d, h: mh.missing_since(s, "1m", 7, datetime(2026, 12, d, h, 30, tzinfo=oh.ET))  # noqa: E731
+    for day in ("2026-12-21", "2026-12-22", "2026-12-23", "2026-12-28"):
+        _save_day(mh.ph, "$VIX", day, 195, 975)
+        _save_day(mh.ph, "SPY", day, 0, 1439)
+    _save_day(mh.ph, "$VIX", "2026-12-24", 195, 795)
+    _save_day(mh.ph, "SPY", "2026-12-24", 0, 1010)
+    _save_day(mh.ph, "$VIX", "2026-12-29", 195, 960)                 # 98% of a day, but not its last 15 minutes
+    _save_day(mh.ph, "$VIX", "2026-12-30", 195, 975)
+    assert since("$VIX", 30, 17) == _ms("2026-12-28", 20), "the day after has bars, 12/29 still lacks its end"
+    _save_day(mh.ph, "$VIX", "2026-12-29", 961, 975)
+    assert since("$VIX", 30, 17) is None
+    _save_day(mh.ph, "SPY", "2026-12-29", 60, 1439)                  # 96% of a day, but not its first hour
+    _save_day(mh.ph, "SPY", "2026-12-30", 420, 1050)
+    assert since("SPY", 30, 17) == _ms("2026-12-28", 20)
+    _save_day(mh.ph, "SPY", "2026-12-29", 0, 59)
+    assert since("SPY", 30, 17) is None, "today's bars before 7:00 come out tomorrow"
+    _save_day(mh.ph, "SPY", "2026-12-30", 1051, 1439)
+    assert since("SPY", 31, 9) == _ms("2026-12-29", 20), "and now they are due"
+
+
+def test_a_friday_ends_earlier_and_that_is_no_gap(tmp_path, monkeypatch):
+    import market_history as mh
+    from datetime import datetime
+    monkeypatch.setattr(mh.ph, "DATA_DIR", str(tmp_path))
+    for day in (7, 8, 9, 10, 11, 14, 15, 16, 17, 18, 21):
+        _save_day(mh.ph, "SPY", f"2026-12-{day:02d}", 0, 1199 if day in (11, 18) else 1439, 5, "5m")
+    at = datetime(2026, 12, 22, 9, 0, tzinfo=oh.ET)
+    assert mh.missing_since("SPY", "5m", 7, at) is None
+
+
+def test_no_request_for_a_symbol_that_is_complete(tmp_path, monkeypatch):
+    import market_history as mh
+    asked = []
+    monkeypatch.setattr(mh, "_get", lambda s, p, t=None: asked.append((p.get("frequency"), p.get("startDate"))) or [])
+    monkeypatch.setattr(mh.ph, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(mh, "missing_since", lambda s, i, days, now=None: {"1m": None, "5m": 777, "1d": None}[i])
+    assert mh.pull_symbol("$VIX", "t") == {"1m": 0, "5m": 0, "1d": 0} and asked == [(5, 777)]
+
+
+def test_a_daily_bar_is_missing_once_its_day_is_over(tmp_path, monkeypatch):
+    import market_history as mh
+    from datetime import datetime
+    monkeypatch.setattr(mh.ph, "DATA_DIR", str(tmp_path))
+    for day in ("2026-12-23", "2026-12-24", "2026-12-28"):
+        _save_day(mh.ph, "$VIX", day, 60, 60, interval="1d")
+    assert mh.missing_since("$VIX", "1d", 6, datetime(2026, 12, 29, 17, 15, tzinfo=oh.ET)) is None
+    assert mh.missing_since("$VIX", "1d", 6, datetime(2026, 12, 30, 1, 0, tzinfo=oh.ET)) is not None
